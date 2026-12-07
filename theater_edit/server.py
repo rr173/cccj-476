@@ -6,12 +6,14 @@
 - 公共帧(public frame)：全片统一时间轴；本地帧(local frame)：单机记录轴
 - 关系：公共帧 = 本地帧 + 偏移(offset)
 """
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from collections import deque
+from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -1155,6 +1157,937 @@ def show_device_poll(conn, did):
             "permit": assignment_view(conn, a["id"]), "server_time": ts}
 
 
+# ====================================================================
+# 团体巡展联票 · 资助结算（出票 / 改退 / 核销 / 凭据与余额查询）
+#
+# 资金模型（金额全部为整数分）：
+#   * 一笔资助 G 有初始额度 A、适用场次集合 S_G（放映单）、UTC 到期时刻 E_G。
+#   * 每张票的结算由若干 ticket_settlement_lines 组成：多笔 grant 行 + 至多一条 self 行，
+#     同一票各行金额之和 == 正票价。结算行 append-only；票被交回后行仍留痕。
+#   * 一次改退受理时刻 now：now >= E_G 即已到期（到期时刻点本身算到期）。
+#   * 办理时 G 可用于新票的额度：
+#       未到期：r_G（本次交回旧票上 G 的占用额）+ b_G（G 当前未被任何票占用的余额）
+#       已到期：仅 r_G（交回票上由 G 支付的金额在同一次改办内直接沿用）
+#     且 G 只能付给场次 ∈ S_G 的新票。
+#   * 同一笔 G 的新扣款先归因于 r_G，再归因于 b_G：
+#       reused_returned = min(u_G, r_G)；used_balance = max(0, u_G - r_G)；
+#       returned_to_grant = r_G - reused_returned（旧票资助没用完的部分退回原笔；
+#       已到期的退回款此后不再可用，计入到期未用）。
+#   * 现金差额：net = 新票自付款合计 - 交回旧票凭据记载的自付款合计；
+#       net>0 为本次补收（不得超过 max_self_charge_cents 授权），net<0 为退还。
+#   * 分配优化：先最大化资助总额；并列时按 (资助到期时刻, 资助编号字典序)、
+#     再按新票行号升序排列扣款单元，逐单元取“实际扣款更大”的方案（基数编码 + 最小费用流）。
+#   * 整次办理一个事务：任一旧票不合格 / 补收超授权 / 校验失败 -> 全部不写，
+#     旧票、资助余额、自付款保持原状；biz_no 仅在成功提交后落库，失败可用同号重试。
+# ====================================================================
+
+class TicketError(Exception):
+    """票务/结算的结构化业务错误（直接以给定 code/payload 返回 HTTP）。"""
+
+    def __init__(self, code, payload):
+        super().__init__(json.dumps(payload, ensure_ascii=False))
+        self.code = code
+        self.payload = payload
+
+
+def ticket_error(http_code, error, message, **extra):
+    payload = {"error": error, "message": message}
+    payload.update(extra)
+    raise TicketError(http_code, payload)
+
+
+def ticket_parse_dt(value):
+    """解析 UTC ISO8601；naive 时间按 UTC 处理；结尾 Z 兼容。"""
+    if isinstance(value, datetime):
+        dt = value
+    else:
+        s = str(value).strip()
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        dt = datetime.fromisoformat(s)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def ticket_ts(dt=None):
+    return (dt or datetime.now(timezone.utc)).astimezone(timezone.utc).isoformat()
+
+
+def ticket_date(dt=None):
+    return (dt or datetime.now(timezone.utc)).astimezone(timezone.utc).strftime("%Y%m%d")
+
+
+def ticket_cents(value, field):
+    """金额入参：必须是整数分（拒绝浮点/布尔/负数由调用方再判）。"""
+    if isinstance(value, bool) or not isinstance(value, int):
+        # 兼容 "123" 之类的整数字符串；拒绝 12.5 这类小数（金额必须整数分）
+        if isinstance(value, str) and re.fullmatch(r"-?\d+", value.strip()):
+            value = int(value.strip())
+        else:
+            ticket_error(400, "bad_amount", f"{field} 必须是整数分（integer cents）",
+                         field=field, got=value)
+    return int(value)
+
+
+def ticket_canonical_hash(payload):
+    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+
+def ticket_resolve_sheet(conn, sheet_id=None, sheet_no=None, field="sheet"):
+    """按 id 或放映单号解析场次（沿用 show_sheets）。"""
+    if sheet_id is not None:
+        try:
+            sid = int(sheet_id)
+        except (TypeError, ValueError):
+            ticket_error(400, "bad_sheet", f"{field} 的 sheet_id 必须是整数", got=sheet_id)
+        row = conn.execute("SELECT * FROM show_sheets WHERE id=?", (sid,)).fetchone()
+        if row is None:
+            ticket_error(404, "sheet_not_found", f"放映单（场次）#{sid} 不存在", sheet_id=sid)
+        return row
+    if sheet_no is not None and str(sheet_no).strip():
+        no = str(sheet_no).strip()
+        row = conn.execute("SELECT * FROM show_sheets WHERE sheet_no=?", (no,)).fetchone()
+        if row is None:
+            ticket_error(404, "sheet_not_found", f"放映单（场次）单号不存在: {no}", sheet_no=no)
+        return row
+    ticket_error(400, "missing_sheet", f"{field} 缺少场次（sheet_id 或 sheet_no）")
+
+
+def ticket_get_group(conn, gid):
+    row = conn.execute("SELECT * FROM ticket_groups WHERE id=?", (int(gid),)).fetchone()
+    if row is None:
+        ticket_error(404, "group_not_found", f"团体 {gid} 不存在", group_id=gid)
+    return row
+
+
+def ticket_create_group(conn, d):
+    name = str(d.get("name") or "").strip()
+    if not name:
+        ticket_error(400, "missing_name", "缺少团体 name")
+    code = str(d.get("code") or "").strip()
+    if not code:
+        n = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM ticket_groups").fetchone()[0]
+        code = f"GRP-{n:04d}"
+    if conn.execute("SELECT 1 FROM ticket_groups WHERE code=?", (code,)).fetchone():
+        ticket_error(409, "group_code_conflict", f"团体编号已存在: {code}", code=code)
+    ts = ticket_ts()
+    gid = conn.execute(
+        "INSERT INTO ticket_groups(code,name,note,created_at) VALUES(?,?,?,?)",
+        (code, name, d.get("note"), ts)).lastrowid
+    conn.commit()
+    return ticket_group_view(conn, gid)
+
+
+def ticket_create_grant(conn, gid, d):
+    group = ticket_get_group(conn, gid)
+    amount = ticket_cents(d.get("amount_cents", d.get("initial_amount_cents")), "amount_cents")
+    if amount < 0:
+        ticket_error(400, "bad_amount", "资助初始金额不能为负", amount_cents=amount)
+    expires_raw = d.get("expires_at")
+    if not expires_raw:
+        ticket_error(400, "missing_expires_at", "资助必须给出 UTC 到期时刻 expires_at")
+    try:
+        expires_dt = ticket_parse_dt(expires_raw)
+    except (ValueError, TypeError):
+        ticket_error(400, "bad_expires_at", "expires_at 必须是 ISO8601 UTC 时刻", got=expires_raw)
+    sheet_refs = d.get("sheet_ids")
+    sheet_nos = d.get("sheet_nos")
+    if sheet_refs is None and sheet_nos is None:
+        ticket_error(400, "missing_sheets", "资助必须指定至少一个适用场次 sheet_ids / sheet_nos")
+    sheet_rows = []
+    seen = set()
+    for ref in (sheet_refs or []):
+        row = ticket_resolve_sheet(conn, sheet_id=ref, field="grant.sheet_ids")
+        if row["id"] not in seen:
+            seen.add(row["id"]); sheet_rows.append(row)
+    for no in (sheet_nos or []):
+        row = ticket_resolve_sheet(conn, sheet_no=no, field="grant.sheet_nos")
+        if row["id"] not in seen:
+            seen.add(row["id"]); sheet_rows.append(row)
+    if not sheet_rows:
+        ticket_error(400, "missing_sheets", "资助至少适用一个场次")
+    grant_no = str(d.get("grant_no") or "").strip()
+    if not grant_no:
+        n = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM ticket_grants").fetchone()[0]
+        grant_no = f"ZZ-{ticket_date()}-{n:04d}"
+    if conn.execute("SELECT 1 FROM ticket_grants WHERE grant_no=?", (grant_no,)).fetchone():
+        ticket_error(409, "grant_no_conflict", f"资助编号已存在: {grant_no}", grant_no=grant_no)
+    ts = ticket_ts()
+    geid = conn.execute(
+        "INSERT INTO ticket_grants(grant_no,group_id,amount_cents,expires_at,note,created_at) "
+        "VALUES(?,?,?,?,?,?)",
+        (grant_no, group["id"], amount, expires_dt.isoformat(), d.get("note"), ts)).lastrowid
+    conn.executemany(
+        "INSERT INTO ticket_grant_sheets(grant_id,sheet_id) VALUES(?,?)",
+        [(geid, s["id"]) for s in sheet_rows])
+    conn.commit()
+    return ticket_grant_view(conn, geid)
+
+
+def ticket_grant_usage(conn, grant_id):
+    """资助金额按票当前状态汇总（结算行 append-only；交回票的行计入 on_returned 留痕）。"""
+    rows = conn.execute(
+        "SELECT t.status AS st, COALESCE(SUM(l.amount_cents),0) AS amt "
+        "FROM ticket_settlement_lines l JOIN tickets t ON t.id=l.ticket_id "
+        "WHERE l.grant_id=? AND l.source_kind='grant' GROUP BY t.status", (grant_id,)).fetchall()
+    by = {r["st"]: int(r["amt"]) for r in rows}
+    return {"on_valid_cents": by.get("valid", 0),
+            "on_checked_in_cents": by.get("checked_in", 0),
+            "on_returned_cents": by.get("returned", 0),
+            "live_cents": by.get("valid", 0) + by.get("checked_in", 0)}
+
+
+def ticket_grant_view(conn, grant_id=None, grant_no=None, at=None):
+    if grant_id is not None:
+        g = conn.execute("SELECT * FROM ticket_grants WHERE id=?", (grant_id,)).fetchone()
+    else:
+        g = conn.execute("SELECT * FROM ticket_grants WHERE grant_no=?", (grant_no,)).fetchone()
+    if g is None:
+        ticket_error(404, "grant_not_found", f"资助不存在: {grant_id or grant_no}")
+    g = dict(g)
+    at_dt = at or datetime.now(timezone.utc)
+    if at_dt.tzinfo is None:
+        at_dt = at_dt.replace(tzinfo=timezone.utc)
+    expires_dt = ticket_parse_dt(g["expires_at"])
+    expired = at_dt >= expires_dt  # 到期时刻起即视为已到期（含相等）
+    usage = ticket_grant_usage(conn, g["id"])
+    amount = int(g["amount_cents"])
+    # 桶恒等：initial = used_valid + used_checked_in + available + expired_unused
+    if expired:
+        available = 0
+        expired_unused = amount - usage["live_cents"]
+    else:
+        available = amount - usage["live_cents"]
+        expired_unused = 0
+    sheets = [dict(r) for r in conn.execute(
+        "SELECT s.id AS sheet_id, s.sheet_no, s.title, s.status AS sheet_status "
+        "FROM ticket_grant_sheets gs JOIN show_sheets s ON s.id=gs.sheet_id "
+        "WHERE gs.grant_id=? ORDER BY s.id", (g["id"],))]
+    group = conn.execute("SELECT id,code,name FROM ticket_groups WHERE id=?",
+                         (g["group_id"],)).fetchone()
+    g.update({
+        "group": dict(group) if group else None,
+        "expires_at_utc": expires_dt.isoformat(),
+        "expired": expired,
+        "accepted_at_utc": at_dt.astimezone(timezone.utc).isoformat(),
+        "used_on_valid_cents": usage["on_valid_cents"],
+        "used_on_checked_in_cents": usage["on_checked_in_cents"],
+        "used_on_returned_history_cents": usage["on_returned_cents"],
+        "used_live_cents": usage["live_cents"],
+        "available_cents": available,
+        "expired_unused_cents": expired_unused,
+        "applicable_sheets": sheets,
+    })
+    return g
+
+
+def ticket_list_grants(conn, group_id=None):
+    sql = "SELECT id FROM ticket_grants"
+    params = ()
+    if group_id is not None:
+        sql += " WHERE group_id=?"
+        params = (int(group_id),)
+    sql += " ORDER BY id"
+    return [ticket_grant_view(conn, r["id"]) for r in conn.execute(sql, params)]
+
+
+def ticket_settlement_lines_view(conn, ticket_id):
+    out = []
+    for r in conn.execute(
+            "SELECT l.*, g.grant_no FROM ticket_settlement_lines l "
+            "LEFT JOIN ticket_grants g ON g.id=l.grant_id "
+            "WHERE l.ticket_id=? ORDER BY l.id", (ticket_id,)):
+        out.append({"source_kind": r["source_kind"],
+                    "grant_id": r["grant_id"],
+                    "grant_no": r["grant_no"],
+                    "amount_cents": int(r["amount_cents"])})
+    return out
+
+
+def ticket_entry_state(status):
+    return {"valid": "admissible", "checked_in": "checked_in",
+            "returned": "returned"}.get(status, status)
+
+
+def ticket_view(conn, ticket_id=None, ticket_no=None):
+    if ticket_id is not None:
+        t = conn.execute(
+            "SELECT t.*, g.code AS group_code, g.name AS group_name, "
+            "s.sheet_no, s.title AS sheet_title, "
+            "cs.sheet_no AS checkin_sheet_no, "
+            "o.biz_no AS issued_biz_no, ro.biz_no AS returned_biz_no "
+            "FROM tickets t "
+            "JOIN ticket_groups g ON g.id=t.group_id "
+            "JOIN show_sheets s ON s.id=t.sheet_id "
+            "LEFT JOIN show_sheets cs ON cs.id=t.checkin_sheet_id "
+            "JOIN ticket_ops o ON o.id=t.issued_op_id "
+            "LEFT JOIN ticket_ops ro ON ro.id=t.returned_op_id "
+            "WHERE t.id=?", (ticket_id,)).fetchone()
+    else:
+        t = conn.execute(
+            "SELECT t.*, g.code AS group_code, g.name AS group_name, "
+            "s.sheet_no, s.title AS sheet_title, "
+            "cs.sheet_no AS checkin_sheet_no, "
+            "o.biz_no AS issued_biz_no, ro.biz_no AS returned_biz_no "
+            "FROM tickets t "
+            "JOIN ticket_groups g ON g.id=t.group_id "
+            "JOIN show_sheets s ON s.id=t.sheet_id "
+            "LEFT JOIN show_sheets cs ON cs.id=t.checkin_sheet_id "
+            "JOIN ticket_ops o ON o.id=t.issued_op_id "
+            "LEFT JOIN ticket_ops ro ON ro.id=t.returned_op_id "
+            "WHERE t.ticket_no=?", (ticket_no,)).fetchone()
+    if t is None:
+        ticket_error(404, "ticket_not_found", f"票不存在: {ticket_id or ticket_no}")
+    t = dict(t)
+    lines = ticket_settlement_lines_view(conn, t["id"])
+    grant_total = sum(l["amount_cents"] for l in lines if l["source_kind"] == "grant")
+    self_cents = sum(l["amount_cents"] for l in lines if l["source_kind"] == "self")
+    t["lines"] = lines
+    t["grant_total_cents"] = grant_total
+    t["self_cents"] = self_cents
+    t["entry_state"] = ticket_entry_state(t["status"])
+    t["admissible"] = t["status"] == "valid"
+    return t
+
+
+def ticket_list_tickets(conn, group_id=None, status=None, sheet_id=None):
+    sql = "SELECT id FROM tickets WHERE 1=1"
+    params = []
+    if group_id is not None:
+        sql += " AND group_id=?"; params.append(int(group_id))
+    if status:
+        sql += " AND status=?"; params.append(str(status))
+    if sheet_id is not None:
+        sql += " AND sheet_id=?"; params.append(int(sheet_id))
+    sql += " ORDER BY id"
+    return [ticket_view(conn, ticket_id=r["id"])
+            for r in conn.execute(sql, params)]
+
+
+def ticket_group_view(conn, gid):
+    g = dict(ticket_get_group(conn, gid))
+    g["grants"] = ticket_list_grants(conn, gid)
+    g["tickets"] = ticket_list_tickets(conn, group_id=gid)
+    g["finance_summary"] = {
+        "grant_initial_cents": sum(x["amount_cents"] for x in g["grants"]),
+        "grant_used_live_cents": sum(x["used_live_cents"] for x in g["grants"]),
+        "grant_available_cents": sum(x["available_cents"] for x in g["grants"]),
+        "grant_expired_unused_cents": sum(x["expired_unused_cents"] for x in g["grants"]),
+        "ticket_count": len(g["tickets"]),
+        "admissible_count": sum(1 for t in g["tickets"] if t["status"] == "valid"),
+        "checked_in_count": sum(1 for t in g["tickets"] if t["status"] == "checked_in"),
+        "returned_count": sum(1 for t in g["tickets"] if t["status"] == "returned"),
+    }
+    return g
+
+
+# ------------------------------------------------------------ 分配优化
+def _dinic_max_flow(n, edge_specs, s, t):
+    """edge_specs: [(u, v, cap), ...]；返回最大流整数。"""
+    graph = [[] for _ in range(n)]
+
+    def add_edge(u, v, cap):
+        graph[u].append([v, len(graph[v]), int(cap)])
+        graph[v].append([u, len(graph[u]) - 1, 0])
+
+    for u, v, cap in edge_specs:
+        if cap > 0:
+            add_edge(u, v, cap)
+    total = 0
+    INF = 10 ** 100
+    while True:
+        level = [-1] * n
+        level[s] = 0
+        q = deque([s])
+        while q:
+            u = q.popleft()
+            for v, _rev, cap in graph[u]:
+                if cap > 0 and level[v] < 0:
+                    level[v] = level[u] + 1
+                    q.append(v)
+        if level[t] < 0:
+            return total
+        it = [0] * n
+
+        def dfs(u, push):
+            if u == t:
+                return push
+            while it[u] < len(graph[u]):
+                e = graph[u][it[u]]
+                v, rev, cap = e
+                if cap > 0 and level[v] == level[u] + 1:
+                    got = dfs(v, min(push, cap))
+                    if got:
+                        e[2] -= got
+                        graph[v][rev][2] += got
+                        return got
+                it[u] += 1
+            return 0
+
+        while True:
+            pushed = dfs(s, INF)
+            if not pushed:
+                break
+            total += pushed
+
+
+def _weighted_lexicographic_flow(cell_specs, grant_nodes, ticket_nodes, sink,
+                                grant_caps, ticket_prices, u_max, priority_cells):
+    """
+    在二分网络上求“资助总额 == u_max”前提下的字典序最优扣款向量。
+    priority_cells: 按比较顺序排列的 (cell_key, weight_i)，weight_i 为基数位权。
+    用单一目标  Σ x_e*(BASE^E + w_i)  编码：
+      主项 BASE^E * 总扣款 保证资助总额最大优先；
+      低位 w_i = BASE^(E-1-i) 且每个 x_e < BASE，故次级目标正是规定的字典序。
+    返回 {cell_key: 实际扣款}。
+    """
+    if u_max <= 0 or not priority_cells:
+        return {key: 0 for key, _w in priority_cells}
+    base = max(1, max(cap for _k, _meta, cap, _cost in cell_specs)) + 1
+    e_count = len(priority_cells)
+    primary = base ** e_count
+    weight_by_key = {key: base ** (e_count - 1 - i)
+                      for i, (key, _cap) in enumerate(priority_cells)}
+    n = sink + 1
+    graph = [[] for _ in range(n)]
+    # 边表示为 [to, rev, cap, cost, key]；保留前向引用以回读流量
+    forward = {}
+
+    def add_edge(u, v, cap, cost, key=None):
+        fwd = [v, len(graph[v]), int(cap), int(cost), key]
+        rev = [u, len(graph[u]), 0, -int(cost), None]
+        graph[u].append(fwd)
+        graph[v].append(rev)
+        if key is not None:
+            forward[key] = (fwd, int(cap))
+
+    source = 0
+    for gid, gnode in grant_nodes.items():
+        add_edge(source, gnode, grant_caps[gid], 0)
+    for tid, tnode in ticket_nodes.items():
+        add_edge(tnode, sink, ticket_prices[tid], 0)
+    for key, meta, cap, _unused in cell_specs:
+        gid, tid = meta
+        cost = -(primary + weight_by_key[key])
+        add_edge(grant_nodes[gid], ticket_nodes[tid], cap, cost, key)
+
+    #  successive shortest path（SPFA，支持负费用）+ 瓶颈推送
+    flow = 0
+    while flow < u_max:
+        dist = [None] * n
+        inq = [False] * n
+        prev_v = [-1] * n
+        prev_e = [-1] * n
+        dist[source] = 0
+        q = deque([source])
+        inq[source] = True
+        while q:
+            u = q.popleft()
+            inq[u] = False
+            for ei, e in enumerate(graph[u]):
+                v, _rev, cap, cost, _key = e
+                if cap > 0 and dist[u] is not None and (
+                        dist[v] is None or dist[u] + cost < dist[v]):
+                    dist[v] = dist[u] + cost
+                    prev_v[v] = u
+                    prev_e[v] = ei
+                    if not inq[v]:
+                        q.append(v)
+                        inq[v] = True
+        if dist[sink] is None:
+            break
+        add = u_max - flow
+        v = sink
+        while v != source:
+            u = prev_v[v]
+            e = graph[u][prev_e[v]]
+            add = min(add, e[2])
+            v = u
+        v = sink
+        while v != source:
+            u = prev_v[v]
+            ei = prev_e[v]
+            e = graph[u][ei]
+            e[2] -= add
+            graph[v][e[1]][2] += add
+            v = u
+        flow += add
+    result = {}
+    for key, (fwd_edge, cap0) in forward.items():
+        result[key] = cap0 - fwd_edge[2]
+    return result
+
+
+def ticket_allocate(grants, new_tickets):
+    """
+    纯规划（不落库）。
+    grants: [{"grant_id", "grant_no", "expires_dt"(aware), "cap_cents",
+              "sheet_ids": set(sheet_id)}]，顺序任意；
+    new_tickets: [{"ticket_key"/index, "line_no", "sheet_id", "price_cents"}]，
+                 顺序应为请求行顺序。
+    返回 {"alloc": {(grant_id, ticket_index): amount}, "total_grant": U,
+          "grant_order": [grant_id...], "cell_order": [(gid, ti)...]}
+    同时给出每张票的自付款 self[ti] = price - 资助合计。
+    """
+    # 资助比较顺序：到期时刻升序 -> 资助编号字典序
+    grant_order = sorted(grants, key=lambda g: (g["expires_dt"], g["grant_no"]))
+    ticket_order = sorted(range(len(new_tickets)),
+                         key=lambda i: (new_tickets[i]["line_no"], i))
+    grant_nodes = {g["grant_id"]: 1 + i for i, g in enumerate(grant_order)}
+    ticket_base = 1 + len(grant_order)
+    ticket_nodes = {ti: ticket_base + j for j, ti in enumerate(ticket_order)}
+    sink = ticket_base + len(new_tickets)
+    n = sink + 1
+    source = 0
+
+    grant_caps = {g["grant_id"]: int(g["cap_cents"]) for g in grant_order}
+    ticket_prices = {ti: int(new_tickets[ti]["price_cents"])
+                     for ti in range(len(new_tickets))}
+
+    cell_specs = []          # (key, (gid, ti), edge_cap, cost_placeholder)
+    priority_cells = []      # (key, cap)  按字典序比较顺序
+    edge_specs_maxflow = []
+    for g in grant_order:
+        gid = g["grant_id"]
+        edge_specs_maxflow.append((source, grant_nodes[gid], grant_caps[gid]))
+        for ti in ticket_order:
+            t = new_tickets[ti]
+            if t["sheet_id"] not in g["sheet_ids"]:
+                continue  # 不合格场次：该扣款单元恒为 0，不进入比较序列
+            cap = min(grant_caps[gid], ticket_prices[ti])
+            if cap <= 0:
+                continue
+            key = (gid, ti)
+            cell_specs.append((key, (gid, ti), cap, 0))
+            priority_cells.append((key, cap))
+            edge_specs_maxflow.append((grant_nodes[gid], ticket_nodes[ti], cap))
+        # 票 -> 汇点
+    for ti in range(len(new_tickets)):
+        edge_specs_maxflow.append((ticket_nodes[ti], sink, ticket_prices[ti]))
+    u_max = _dinic_max_flow(n, edge_specs_maxflow, source, sink)
+    alloc = _weighted_lexicographic_flow(
+        cell_specs, grant_nodes, ticket_nodes, sink,
+        grant_caps, ticket_prices, u_max, priority_cells)
+    # alloc 的 key 就是 (gid, ti)
+    by_ticket = [0] * len(new_tickets)
+    by_grant = {g["grant_id"]: 0 for g in grant_order}
+    for (gid, ti), amt in alloc.items():
+        amt = int(amt)
+        if amt:
+            by_ticket[ti] += amt
+            by_grant[gid] += amt
+    self_by_ticket = [new_tickets[i]["price_cents"] - by_ticket[i]
+                      for i in range(len(new_tickets))]
+    return {"alloc": {k: int(v) for k, v in alloc.items() if int(v) > 0},
+            "total_grant": int(u_max),
+            "grant_order": [g["grant_id"] for g in grant_order],
+            "grant_order_rows": grant_order,
+            "ticket_order": ticket_order,
+            "grant_used": by_grant,
+            "ticket_grant": by_ticket,
+            "self_by_ticket": self_by_ticket}
+
+
+# ------------------------------------------------------------ 办理（出票/改退）
+def _load_returned_tickets(conn, group_id, d):
+    """解析并严格校验交回旧票：存在、同团体、有效未核销、不重复。"""
+    refs = []
+    for no in (d.get("return_ticket_nos") or []):
+        refs.append(("no", str(no)))
+    for tid in (d.get("return_ticket_ids") or []):
+        refs.append(("id", tid))
+    tickets_out, seen = [], set()
+    for kind, ref in refs:
+        if kind == "no":
+            t = conn.execute("SELECT * FROM tickets WHERE ticket_no=?", (ref,)).fetchone()
+            if t is None:
+                ticket_error(404, "ticket_not_found", f"交回票号不存在: {ref}",
+                             ticket_no=ref)
+            key = t["id"]
+        else:
+            try:
+                tid = int(ref)
+            except (TypeError, ValueError):
+                ticket_error(400, "bad_ticket_ref", "return_ticket_ids 必须是整数", got=ref)
+            t = conn.execute("SELECT * FROM tickets WHERE id=?", (tid,)).fetchone()
+            if t is None:
+                ticket_error(404, "ticket_not_found", f"交回票不存在: #{tid}", ticket_id=tid)
+            key = t["id"]
+        if key in seen:
+            ticket_error(400, "duplicate_return_ticket",
+                         f"同一张票在交回清单中重复: {t['ticket_no']}",
+                         ticket_no=t["ticket_no"])
+        seen.add(key)
+        if t["group_id"] != group_id:
+            ticket_error(409, "ticket_group_mismatch",
+                         f"票 {t['ticket_no']} 属于其他团体，不能在本团体办理中交回",
+                         ticket_no=t["ticket_no"], ticket_group_id=t["group_id"],
+                         request_group_id=group_id)
+        if t["status"] == "checked_in":
+            ticket_error(409, "ticket_already_checked_in",
+                         f"票 {t['ticket_no']} 已核销，结算保留原票，不能交回改退",
+                         ticket_no=t["ticket_no"], status=t["status"])
+        if t["status"] == "returned":
+            ticket_error(409, "ticket_already_returned",
+                         f"票 {t['ticket_no']} 已在先前办理中交回，失去入场资格，不能再次交回",
+                         ticket_no=t["ticket_no"], status=t["status"])
+        if t["status"] != "valid":
+            ticket_error(409, "ticket_not_returnable",
+                         f"票 {t['ticket_no']} 当前状态 {t['status']}，不可交回",
+                         ticket_no=t["ticket_no"], status=t["status"])
+        tickets_out.append(dict(t))
+    return tickets_out
+
+
+def ticket_operate(conn, d, now=None):
+    """
+    统一办理入口：只出新票=购买；只交回旧票=退款；两者都有=改办。
+    成功返回 (voucher, replayed)；任何业务失败抛 TicketError 且不留下任何写入。
+    """
+    if not isinstance(d, dict):
+        ticket_error(400, "bad_request", "请求体必须是 JSON 对象")
+    biz_no = str(d.get("biz_no") or "").strip()
+    if not biz_no:
+        ticket_error(400, "missing_biz_no", "缺少业务号 biz_no（幂等键，由办理方生成）")
+    if len(biz_no) > 128:
+        ticket_error(400, "bad_biz_no", "biz_no 最长 128 字符")
+    try:
+        group_id = int(d.get("group_id"))
+    except (TypeError, ValueError):
+        ticket_error(400, "missing_group", "缺少整数 group_id")
+    group = ticket_get_group(conn, group_id)
+    accepted_dt = now or datetime.now(timezone.utc)
+    if accepted_dt.tzinfo is None:
+        accepted_dt = accepted_dt.replace(tzinfo=timezone.utc)
+    accepted_dt = accepted_dt.astimezone(timezone.utc)
+    accepted_at = accepted_dt.isoformat()
+
+    request_hash = ticket_canonical_hash(d)
+    existing = conn.execute("SELECT * FROM ticket_ops WHERE biz_no=?", (biz_no,)).fetchone()
+    if existing is not None:
+        if existing["request_hash"] != request_hash:
+            ticket_error(409, "biz_no_content_conflict",
+                         f"业务号 {biz_no} 已办成且请求内容不同：同号重送必须原样；"
+                         "如需新办理请使用新业务号",
+                         biz_no=biz_no,
+                         stored_request_hash=existing["request_hash"],
+                         request_hash=request_hash,
+                         original_voucher=json.loads(existing["voucher_json"]))
+        return json.loads(existing["voucher_json"]), True
+
+    # ---- 解析新票行
+    raw_new = d.get("new_tickets")
+    if raw_new is None:
+        raw_new = []
+    if not isinstance(raw_new, list):
+        ticket_error(400, "bad_new_tickets", "new_tickets 必须是数组")
+    norm_new, seen_lines = [], set()
+    for i, t in enumerate(raw_new):
+        if not isinstance(t, dict):
+            ticket_error(400, "bad_new_ticket", f"new_tickets[{i}] 必须是对象")
+        line = ticket_cents(t.get("line_no"), f"new_tickets[{i}].line_no")
+        if line <= 0:
+            ticket_error(400, "bad_line_no", f"new_tickets[{i}].line_no 必须是正整数",
+                         index=i, line_no=line)
+        if line in seen_lines:
+            ticket_error(400, "duplicate_line_no", f"新票行号重复: {line}", line_no=line)
+        seen_lines.add(line)
+        sheet = ticket_resolve_sheet(
+            conn, sheet_id=t.get("sheet_id"), sheet_no=t.get("sheet_no"),
+            field=f"new_tickets[{i}]")
+        price = ticket_cents(t.get("face_price_cents", t.get("price_cents")),
+                            f"new_tickets[{i}].face_price_cents")
+        if price < 0:
+            ticket_error(400, "bad_price", f"新票行 {line} 正票价不能为负", line_no=line)
+        norm_new.append({"line_no": line, "sheet_id": sheet["id"],
+                         "sheet_no": sheet["sheet_no"], "sheet_title": sheet["title"],
+                         "price_cents": price})
+
+    old_tickets = _load_returned_tickets(conn, group_id, d)
+    if not norm_new and not old_tickets:
+        ticket_error(400, "empty_operation",
+                     "新票与交回旧票至少提供一项（只提交新票为购买，只交回旧票为退款）")
+    max_self = ticket_cents(d.get("max_self_charge_cents", 0), "max_self_charge_cents")
+    if max_self < 0:
+        ticket_error(400, "bad_authorization", "max_self_charge_cents 不能为负",
+                     max_self_charge_cents=max_self)
+
+    kind = "purchase" if norm_new and not old_tickets else \
+           "refund" if old_tickets and not norm_new else "change"
+
+    # ---- 载入本团体全部资助及办理前占用
+    grant_rows = conn.execute("SELECT * FROM ticket_grants WHERE group_id=? ORDER BY id",
+                               (group_id,)).fetchall()
+    returned_ids = [t["id"] for t in old_tickets]
+    grants_plan = []
+    grant_settlement_calc = []
+    for gr in grant_rows:
+        gr = dict(gr)
+        exp_dt = ticket_parse_dt(gr["expires_at"])
+        expired = accepted_dt >= exp_dt
+        sheet_ids = {r["sheet_id"] for r in conn.execute(
+            "SELECT sheet_id FROM ticket_grant_sheets WHERE grant_id=?", (gr["id"],))}
+        usage = ticket_grant_usage(conn, gr["id"])
+        live = usage["live_cents"]
+        # 本次交回旧票上该资助的占用额 r_G（旧票结算行是既定凭据）
+        if returned_ids:
+            placeholders = ",".join("?" * len(returned_ids))
+            r_g = int(conn.execute(
+                f"SELECT COALESCE(SUM(l.amount_cents),0) FROM ticket_settlement_lines l "
+                f"WHERE l.grant_id=? AND l.source_kind='grant' "
+                f"AND l.ticket_id IN ({placeholders})",
+                [gr["id"], *returned_ids]).fetchone()[0])
+        else:
+            r_g = 0
+        balance_before = int(gr["amount_cents"]) - live  # 未被任何票占用的原可用余额
+        cap = r_g + balance_before if not expired else r_g
+        cap = max(cap, 0)
+        grants_plan.append({"grant_id": gr["id"], "grant_no": gr["grant_no"],
+                           "expires_dt": exp_dt, "expired": expired,
+                           "amount_cents": int(gr["amount_cents"]),
+                           "sheet_ids": sheet_ids, "cap_cents": cap})
+        grant_settlement_calc.append({
+            "grant_id": gr["id"], "grant_no": gr["grant_no"],
+            "expires_at_utc": exp_dt.isoformat(), "expired_at_accept": expired,
+            "initial_cents": int(gr["amount_cents"]),
+            "old_held_cents": r_g, "balance_before_cents": balance_before,
+            "cap_cents": cap})
+
+    # ---- 最优分法
+    plan = ticket_allocate(grants_plan, norm_new) if norm_new else \
+        {"alloc": {}, "total_grant": 0, "grant_order": [], "grant_order_rows": grants_plan,
+         "ticket_order": [], "grant_used": {g["grant_id"]: 0 for g in grants_plan},
+         "ticket_grant": [0] * len(norm_new),
+         "self_by_ticket": [0] * len(norm_new)}
+    alloc = plan["alloc"]
+
+    # ---- 现金差额（新票自付款 - 旧票凭据自付款）
+    new_self_total = sum(plan["self_by_ticket"])
+    old_self_total = 0
+    old_grant_total = 0
+    for t in old_tickets:
+        lines = ticket_settlement_lines_view(conn, t["id"])
+        old_self_total += sum(l["amount_cents"] for l in lines
+                              if l["source_kind"] == "self")
+        old_grant_total += sum(l["amount_cents"] for l in lines
+                               if l["source_kind"] == "grant")
+    net = new_self_total - old_self_total
+    collect = net if net > 0 else 0
+    refund = -net if net < 0 else 0
+    if collect > max_self:
+        ticket_error(409, "self_charge_exceeds_authorization",
+                     f"本次应补收自付款 {collect} 分，超过授权上限 "
+                     f"{max_self} 分；整次办理未生效，原票与资助余额保持原状",
+                     biz_no=biz_no, required_collect_cents=collect,
+                     max_self_charge_cents=max_self, net_cents=net,
+                     new_self_cents=new_self_total,
+                     returned_self_cents=old_self_total)
+
+    # ================= 写入阶段（一个事务，一次提交） =================
+    ts = ticket_ts(accepted_dt)
+    try:
+        op_id = conn.execute(
+            "INSERT INTO ticket_ops(biz_no,group_id,kind,request_hash,request_json,"
+            "voucher_json,accepted_at,created_at) VALUES(?,?,?,?,?,?,?,?)",
+            (biz_no, group_id, kind, request_hash,
+             json.dumps(d, ensure_ascii=False), "{}", accepted_at, ts)).lastrowid
+
+        new_voucher_tickets = []
+        for ti, t in enumerate(norm_new):
+            ticket_no = f"LP-{ticket_date(accepted_dt)}-{op_id:04d}-L{t['line_no']:02d}"
+            tid = conn.execute(
+                "INSERT INTO tickets(ticket_no,group_id,line_no,sheet_id,face_price_cents,"
+                "status,issued_op_id,created_at) VALUES(?,?,?,?,?,'valid',?,?)",
+                (ticket_no, group_id, t["line_no"], t["sheet_id"], t["price_cents"],
+                 op_id, ts)).lastrowid
+            grant_lines = []
+            for g in plan["grant_order_rows"]:
+                amt = int(alloc.get((g["grant_id"], ti), 0))
+                if amt > 0:
+                    conn.execute(
+                        "INSERT INTO ticket_settlement_lines(ticket_id,op_id,source_kind,"
+                        "grant_id,amount_cents,created_at) VALUES(?,?, 'grant',?,?,?)",
+                        (tid, op_id, g["grant_id"], amt, ts))
+                    grant_lines.append({"source_kind": "grant",
+                                        "grant_id": g["grant_id"],
+                                        "grant_no": g["grant_no"],
+                                        "amount_cents": amt})
+            self_amt = int(plan["self_by_ticket"][ti])
+            if self_amt > 0:
+                conn.execute(
+                    "INSERT INTO ticket_settlement_lines(ticket_id,op_id,source_kind,"
+                    "grant_id,amount_cents,created_at) VALUES(?,?, 'self',NULL,?,?)",
+                    (tid, op_id, self_amt, ts))
+            all_lines = list(grant_lines)
+            if self_amt > 0:
+                all_lines.append({"source_kind": "self", "grant_id": None,
+                                  "grant_no": None, "amount_cents": self_amt})
+            new_voucher_tickets.append({
+                "ticket_no": ticket_no, "ticket_id": tid,
+                "line_no": t["line_no"],
+                "sheet_id": t["sheet_id"], "sheet_no": t["sheet_no"],
+                "sheet_title": t["sheet_title"],
+                "face_price_cents": t["price_cents"],
+                "settlement_lines": all_lines,
+                "grant_lines": grant_lines,
+                "grant_total_cents": sum(x["amount_cents"] for x in grant_lines),
+                "self_cents": self_amt})
+
+        returned_voucher_tickets = []
+        for t in old_tickets:
+            cur = conn.execute(
+                "UPDATE tickets SET status='returned', returned_op_id=?, returned_at=? "
+                "WHERE id=? AND status='valid'", (op_id, ts, t["id"]))
+            if cur.rowcount != 1:
+                # 并发/状态变化兜底：整次回滚
+                raise sqlite3.IntegrityError(f"票 {t['ticket_no']} 状态已变化，交回失败")
+            lines = ticket_settlement_lines_view(conn, t["id"])
+            returned_voucher_tickets.append({
+                "ticket_no": t["ticket_no"], "ticket_id": t["id"],
+                "line_no": t["line_no"],
+                "sheet_id": t["sheet_id"],
+                "sheet_no": conn.execute("SELECT sheet_no FROM show_sheets WHERE id=?",
+                                         (t["sheet_id"],)).fetchone()["sheet_no"],
+                "sheet_title": conn.execute("SELECT title FROM show_sheets WHERE id=?",
+                                            (t["sheet_id"],)).fetchone()["title"],
+                "face_price_cents": int(t["face_price_cents"]),
+                "settlement_lines": lines,
+                "grant_lines": [l for l in lines if l["source_kind"] == "grant"],
+                "grant_total_cents": sum(l["amount_cents"] for l in lines
+                                         if l["source_kind"] == "grant"),
+                "self_cents": sum(l["amount_cents"] for l in lines
+                                  if l["source_kind"] == "self"),
+                "returned_at": ts})
+
+        # ---- 资助级结算：归因 + 归还 + 办理后余额（按受理时刻口径）
+        grant_settlements = []
+        for calc in grant_settlement_calc:
+            gid = calc["grant_id"]
+            u_g = int(plan["grant_used"].get(gid, 0))
+            r_g = calc["old_held_cents"]
+            reused_returned = min(u_g, r_g)
+            used_balance = max(0, u_g - r_g)
+            returned_to_grant = r_g - reused_returned
+            # 办理后该资助仍压在有效/已核销票上的金额（含本次新票）
+            post_usage = ticket_grant_usage(conn, gid)
+            amount = calc["initial_cents"]
+            if calc["expired_at_accept"]:
+                post_available = 0
+                post_expired_unused = amount - post_usage["live_cents"]
+            else:
+                post_available = amount - post_usage["live_cents"]
+                post_expired_unused = 0
+            grant_settlements.append({
+                "grant_id": gid, "grant_no": calc["grant_no"],
+                "expires_at_utc": calc["expires_at_utc"],
+                "expired_at_accept": calc["expired_at_accept"],
+                "initial_cents": amount,
+                "old_held_cents": r_g,
+                "balance_before_cents": calc["balance_before_cents"],
+                "usable_cap_cents": calc["cap_cents"],
+                "new_used_cents": u_g,
+                "reused_returned_cents": reused_returned,
+                "used_balance_cents": used_balance,
+                "returned_to_grant_cents": returned_to_grant,
+                "used_on_valid_after_cents": post_usage["on_valid_cents"],
+                "used_on_checked_in_after_cents": post_usage["on_checked_in_cents"],
+                "available_after_cents": post_available,
+                "expired_unused_after_cents": post_expired_unused})
+
+        voucher = {
+            "biz_no": biz_no,
+            "op_id": op_id,
+            "kind": kind,
+            "accepted_at_utc": accepted_at,
+            "group": {"group_id": group["id"], "code": group["code"], "name": group["name"]},
+            "cash_settlement": {
+                "new_self_cents": new_self_total,
+                "returned_self_cents": old_self_total,
+                "net_cents": net,
+                "collect_cents": collect,
+                "refund_cents": refund,
+                "max_self_charge_cents": max_self,
+                "authorized": collect <= max_self,
+                "currency": "CNY_CENTS",
+                "summary": (f"本次应补收 {collect} 分" if collect
+                            else f"本次应退还 {refund} 分" if refund
+                            else "本次无现金差额（新票自付款与交回旧票自付款相抵）")},
+            "totals": {
+                "new_face_cents": sum(t["price_cents"] for t in norm_new),
+                "new_grant_cents": int(plan["total_grant"]),
+                "new_self_cents": new_self_total,
+                "returned_face_cents": sum(int(t["face_price_cents"]) for t in old_tickets),
+                "returned_grant_cents": old_grant_total,
+                "returned_self_cents": old_self_total,
+                "new_ticket_count": len(norm_new),
+                "returned_ticket_count": len(old_tickets)},
+            "new_tickets": new_voucher_tickets,
+            "returned_tickets": returned_voucher_tickets,
+            "grant_settlements": grant_settlements,
+            "allocation_rule": "资助总额最大；并列按(到期时刻,资助编号)、新票行号升序逐扣款单元取多",
+            "message": "整次办理已一起生效；本凭据由票务与财务共同核对，重送同 biz_no 返回本凭据",
+        }
+        conn.execute("UPDATE ticket_ops SET voucher_json=? WHERE id=?",
+                     (json.dumps(voucher, ensure_ascii=False), op_id))
+        conn.commit()
+        return voucher, False
+    except Exception:
+        conn.rollback()
+        raise
+
+
+def ticket_checkin(conn, ticket_no, d):
+    t = conn.execute("SELECT * FROM tickets WHERE ticket_no=?", (str(ticket_no),)).fetchone()
+    if t is None:
+        ticket_error(404, "ticket_not_found", f"票不存在: {ticket_no}")
+    t = dict(t)
+    sheet_ref = d.get("sheet_id", d.get("sheet_no"))
+    if sheet_ref is not None and str(sheet_ref).strip() != "":
+        sheet = ticket_resolve_sheet(conn, sheet_id=d.get("sheet_id"),
+                                     sheet_no=d.get("sheet_no"), field="checkin")
+        if sheet["id"] != t["sheet_id"]:
+            ticket_error(409, "checkin_sheet_mismatch",
+                         f"票 {t['ticket_no']} 的场次是 {t['sheet_id']}，"
+                         f"核销登记场次为 {sheet['id']}（{sheet['sheet_no']}），票与场次不一致",
+                         ticket_no=t["ticket_no"], ticket_sheet_id=t["sheet_id"],
+                         checkin_sheet_id=sheet["id"],
+                         ticket_sheet_no=conn.execute(
+                             "SELECT sheet_no FROM show_sheets WHERE id=?",
+                             (t["sheet_id"],)).fetchone()["sheet_no"],
+                         checkin_sheet_no=sheet["sheet_no"])
+    if t["status"] == "returned":
+        ticket_error(409, "ticket_returned_no_entry",
+                     f"票 {t['ticket_no']} 已交回改退，失去入场资格，不能核销",
+                     ticket_no=t["ticket_no"], status=t["status"])
+    if t["status"] == "checked_in":
+        return {"idempotent": True, "checked_in": True,
+                "message": f"票 {t['ticket_no']} 已核销，重复登记返回原核销状态",
+                "ticket": ticket_view(conn, ticket_id=t["id"])}
+    ts = ticket_ts()
+    conn.execute(
+        "UPDATE tickets SET status='checked_in', checked_in_at=?, checkin_sheet_id=? "
+        "WHERE id=?", (ts, t["sheet_id"], t["id"]))
+    conn.commit()
+    return {"idempotent": False, "checked_in": True,
+            "message": f"票 {t['ticket_no']} 已按场次 "
+                       f"{conn.execute('SELECT sheet_no FROM show_sheets WHERE id=?', (t['sheet_id'],)).fetchone()['sheet_no']} 核销",
+            "ticket": ticket_view(conn, ticket_id=t["id"])}
+
+
+def ticket_get_op_voucher(conn, biz_no):
+    row = conn.execute("SELECT * FROM ticket_ops WHERE biz_no=?", (str(biz_no),)).fetchone()
+    if row is None:
+        ticket_error(404, "op_not_found", f"业务号不存在（可能办理失败未留痕，可重试）: {biz_no}",
+                     biz_no=biz_no)
+    return {"biz_no": row["biz_no"], "op_id": row["id"], "kind": row["kind"],
+            "group_id": row["group_id"], "accepted_at_utc": row["accepted_at"],
+            "created_at": row["created_at"],
+            "request": json.loads(row["request_json"]),
+            "voucher": json.loads(row["voucher_json"])}
+
+
 # ---------------------------------------------------------------- HTTP 层
 class Handler(BaseHTTPRequestHandler):
     server_version = "TheaterEdit/1.0"
@@ -1205,6 +2138,8 @@ class Handler(BaseHTTPRequestHandler):
         path, qs = u.path, parse_qs(u.query)
         conn = connect()
         try:
+            if self.route_ticket(method, path, conn):
+                return
             if self.route_show(method, path, conn):
                 return
             if method == "GET" and path == "/":
@@ -1235,6 +2170,66 @@ class Handler(BaseHTTPRequestHandler):
             raise ApiError(404, f"无此路由: {method} {path}")
         finally:
             conn.close()
+
+    # ------------------------------------------------------------ 团体联票路由
+    TICKET_PREFIXES = ("/api/ticket-groups", "/api/tickets", "/api/grants",
+                       "/api/ticket-ops")
+
+    def route_ticket(self, method, path, conn):
+        if not any(path == p or path.startswith(p + "/") for p in self.TICKET_PREFIXES):
+            return False
+        try:
+            self._ticket_dispatch(method, path, conn)
+        except TicketError as e:
+            self._send(e.code, e.payload)
+        return True
+
+    def _ticket_dispatch(self, method, path, conn):
+        # 统一办理：出票 / 改退（POST，随 do_POST 的 WRITE_LOCK 串行化）
+        if method == "POST" and path == "/api/tickets/operate":
+            voucher, replayed = ticket_operate(conn, self._body())
+            return self._send(200 if replayed else 201,
+                              {**voucher, "idempotent": replayed})
+        # 团体
+        if method == "POST" and path == "/api/ticket-groups":
+            return self._send(201, ticket_create_group(conn, self._body()))
+        if method == "GET" and path == "/api/ticket-groups":
+            rows = [ticket_group_view(conn, r["id"])
+                    for r in conn.execute("SELECT id FROM ticket_groups ORDER BY id")]
+            return self._send(200, rows)
+        m = re.fullmatch(r"/api/ticket-groups/(\d+)", path)
+        if method == "GET" and m:
+            return self._send(200, ticket_group_view(conn, int(m.group(1))))
+        m = re.fullmatch(r"/api/ticket-groups/(\d+)/grants", path)
+        if method == "POST" and m:
+            return self._send(201, ticket_create_grant(conn, int(m.group(1)), self._body()))
+        # 资助
+        if method == "GET" and path == "/api/grants":
+            qs = parse_qs(urlparse(self.path).query)
+            gid = qs["group_id"][0] if "group_id" in qs else None
+            return self._send(200, ticket_list_grants(conn, gid))
+        m = re.fullmatch(r"/api/grants/([A-Za-z0-9._\-]+)", path)
+        if method == "GET" and m:
+            return self._send(200, ticket_grant_view(conn, grant_no=m.group(1)))
+        # 业务凭据
+        m = re.fullmatch(r"/api/ticket-ops/([A-Za-z0-9._\-]+)", path)
+        if method == "GET" and m:
+            return self._send(200, ticket_get_op_voucher(conn, m.group(1)))
+        # 票清单 / 单票 / 核销
+        if method == "GET" and path == "/api/tickets":
+            qs = parse_qs(urlparse(self.path).query)
+            gid = qs["group_id"][0] if "group_id" in qs else None
+            status = qs["status"][0] if "status" in qs else None
+            sheet_id = qs["sheet_id"][0] if "sheet_id" in qs else None
+            return self._send(200, ticket_list_tickets(
+                conn, group_id=gid, status=status, sheet_id=sheet_id))
+        m = re.fullmatch(r"/api/tickets/([A-Za-z0-9._\-]+)/(checkin|check-in|verify|entry)", path)
+        if method == "POST" and m:
+            return self._send(200, ticket_checkin(conn, m.group(1), self._body()))
+        m = re.fullmatch(r"/api/tickets/([A-Za-z0-9._\-]+)", path)
+        if method == "GET" and m:
+            return self._send(200, ticket_view(conn, ticket_no=m.group(1)))
+        raise ApiError(404, f"无此团体票务路由: {method} {path}")
 
     # ------------------------------------------------------------ 放映控制路由
     def _show_normalize(self, path):
@@ -1328,7 +2323,17 @@ class Handler(BaseHTTPRequestHandler):
                 "POST /api/show/sheets/{id}/revisions · POST /api/show/sheets/{id}/release "
                 "· POST /api/show/sheets/{id}/abort\n"
                 "POST /api/show/devices/{id}/readiness · GET /api/show/devices/{id}/poll "
-                "· POST /api/show/devices/{id}/finish · GET /api/show/permits/{permit_no</pre></body></html>")
+                "· POST /api/show/devices/{id}/finish · GET /api/show/permits/{permit_no}\n"
+                "团体联票与资助结算（/api/ticket-groups、/api/grants、/api/tickets、"
+                "/api/ticket-ops）：\n"
+                "POST /api/ticket-groups · GET /api/ticket-groups · "
+                "GET /api/ticket-groups/{id} · POST /api/ticket-groups/{id}/grants\n"
+                "GET /api/grants[?group_id=] · GET /api/grants/{grant_no}\n"
+                "POST /api/tickets/operate（biz_no 幂等；new_tickets / return_ticket_nos / "
+                "max_self_charge_cents）\n"
+                "GET /api/tickets[?group_id=&status=&sheet_id=] · GET /api/tickets/{ticket_no} "
+                "· POST /api/tickets/{ticket_no}/checkin\n"
+                "GET /api/ticket-ops/{biz_no}（最初结算凭据）</pre></body></html>")
         body = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")

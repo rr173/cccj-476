@@ -16,10 +16,15 @@ python3 -I demo.py
 # 放映控制（三屏同单开场）真实 HTTP 演示：换单 / 跨单抢设备 / 中止分时释放 / 重启续存
 python3 -I demo_show.py
 
+# 团体联票 + 资助结算（出票/改退/核销/到期迁移/失败重送/并发/重启）真实 HTTP 演示（67 项断言）
+python3 -I demo_tickets.py
+
 # 领域规则单元测试（临时 SQLite，不起 HTTP）
 python3 -I test_rules.py
 # 放映控制状态机单元测试（分配/幂等/中止/迟到消息/新连接续存）
 python3 -I test_show.py
+# 团体联票/资助分摊单元测试（含与暴力枚举对拍的分配器，19 项）
+python3 -I test_tickets.py
 ```
 
 ## 帧轴模型
@@ -167,6 +172,219 @@ python3 -I test_show.py
    旧许可的重复 finish / 迟到 start 均不影响新占用。
 5. 收尾核对：6 张单全部 `closed`、无 active/aborting screening、无设备占用；旧剪辑域接口与 `demo.py` 不受影响。
 
+## 团体巡展联票 · 资助出票 / 改退 / 核销 / 结算凭据
+
+在剪辑约束与放映控制之上新增的**团体联票 + 赞助款结算**子系统：学校团按放映单（场次）
+买巡展联票，财务为团体登记多笔限定场次、带 UTC 到期时刻的资助；团体临时改行程时，
+原票上已到期的资助仍可随交回的旧票在同一次改办中迁移到该资助指定的合格场次。
+票务与财务拿到**同一份逐票可核对的结算凭据**（业务号 `biz_no` 幂等留档）。
+所有金额一律**整数分**；自付款只在本地 SQLite 记账，不接外部支付。
+
+### 领域模型与不变量
+
+- **团体 `ticket_groups`**：编号 `code` 唯一（可自动 `GRP-0001`）。
+- **资助 `ticket_grants` + `ticket_grant_sheets`**：一个团体可登记多笔；每笔有
+  编号 `grant_no`（唯一，可自动 `ZZ-YYYYMMDD-0001`）、初始金额 `amount_cents`、
+  适用场次集合（`sheet_ids` / `sheet_nos`，**直接引用现有 `show_sheets`**，
+  即“沿用已有放映单作为场次编号”）、UTC 到期时刻 `expires_at`（ISO8601，`Z` 可）。
+- **票 `tickets`**：票号 `ticket_no`（服务端生成，如
+  `LP-20261207-0004-L01`，含办理 op 与行号，重启不冲突）、团体、请求内行号
+  `line_no`、场次 `sheet_id`、正票价 `face_price_cents`、状态：
+  - `valid`：有效且未核销，可入场、可被改退交回（入场状态 `admissible`）；
+  - `checked_in`：票务登记核销后（`checked_in_at` + 核销场次），**原结算永久保留**，
+    不可再交回（入场状态 `checked_in`）；
+  - `returned`：在某次改退中交回，**失去入场资格**，核销被拒（入场状态 `returned`）。
+- **结算分摊 `ticket_settlement_lines`（append-only）**：每张票的结算由若干
+  `grant` 行（`grant_id` + 金额）与至多一条 `self` 行（自付款）组成，
+  同一票各行金额之和恒等于正票价。旧票交回后其分摊行**不删除、不改写**，
+  资助“仍用于有效票/已核销票”的金额由这些行按 `tickets.status` 汇总。
+- **办理 `ticket_ops`**：客户端业务号 `biz_no` 唯一；存规范化请求哈希
+  `request_hash`、原始请求与**最初凭据 `voucher_json`**、服务受理时刻
+  `accepted_at`（到期判定基准）。
+
+### 一次办理的资金规则（`POST /api/tickets/operate`）
+
+请求：
+
+```json
+{
+  "biz_no": "BIZ-CHANGE-MAIN",          // 业务号（幂等键，必填，<=128 字符）
+  "group_id": 1,
+  "new_tickets": [                       // 新票行；可空，但与 return_ticket_nos 至少一项
+    {"line_no": 1, "sheet_id": 3, "face_price_cents": 25000}
+    // 也可用 "sheet_no": "XF-TK-NEW"；line_no 为请求内正整数且不重复
+  ],
+  "return_ticket_nos": ["LP-20261207-0001-L01"],  // 交回旧票（票号；也支持 return_ticket_ids）
+  "max_self_charge_cents": 100000        // 本次最多可补收的自付款（分），缺省 0
+}
+```
+
+- 只给 `new_tickets` → `kind=purchase`（购买）；只给交回票 → `kind=refund`（退款）；
+  两者都有 → `kind=change`（改办）。交回票必须属于同一团体、状态 `valid` 且未核销、
+  清单内不重复；**来自不同次出票（不同 `issued_op_id`）的票可在同一次办理中一起交回**。
+- **到期判定**：以服务受理时刻 `now` 与 `expires_at` 比较，`now >= expires_at` 即已到期
+  （**到期时刻点本身算到期**）。
+- 每笔资助 G 对本次新票的可用额度：
+  - 未到期：`cap_G = r_G + b_G`，其中 `r_G` = 本次交回旧票上 G 的分摊额
+    （“本次交回的原票所占金额”），`b_G` = G 初始额 − 当前全部在票分摊
+    （“原可用余额”，含被交回旧票之外的有效票与已核销票占用）；
+  - 已到期：`cap_G = r_G`——只能把本次交回票上由 G 支付的金额在同一次改办内直接沿用；
+  - 无论是否到期，G 只能支付场次 ∈ 其适用场次集合的新票（不合格场次的扣款单元恒为 0）。
+- **分摊优化（确定性、可复算）**：每张新票的资助合计 ≤ 正票价，缺口即该票自付款。
+  第一步最大化**资助总额**；并列时按比较序列
+  `(资助到期时刻升序, 资助编号字典序)` 外循环、`新票行号升序` 内循环，
+  对每个扣款单元 `(G, 新票行)` 的实际扣款做字典序最大化——第一处不同取扣得较多的方案。
+  实现把该字典序编码为基数位权目标，用 Dinic 求最大流、再用最小费用流
+  （SPFA + 瓶颈推送）求最大总额下的字典序最优分法；`test_tickets.py` 用独立暴力枚举
+  对 120 个随机小实例对拍一致。
+- **资助级归因与归还**（同一笔 G 先吃交回款、再吃余额）：
+  `reused_returned = min(u_G, r_G)`，`used_balance = max(0, u_G - r_G)`，
+  `returned_to_grant = r_G − reused_returned`（旧票资助没用完的部分退回原笔；
+  已到期资助的退回款此后不可用，计入 `expired_unused_cents`）。
+- **现金差额**：`net = 新票自付款合计 − 交回旧票凭据上记载的自付款合计`；
+  `net > 0` 为本次**补收**，必须 `net ≤ max_self_charge_cents` 授权，否则
+  `409 self_charge_exceeds_authorization`；`net < 0` 为本次**退还** `−net`。
+- **整次原子生效**：所有校验与规划在写库前完成，写入与凭据在一个事务一次提交；
+  任一旧票不合格、重复、跨团体、已核销/已交回，或补收超授权，或任何写入异常，
+  全部回滚——原票状态、资助余额、自付款均保持原状，且失败请求**不落 `ticket_ops`**，
+  可用同一 `biz_no` 重新尝试（重试内容允许变化）。
+- **幂等与冲突**：`biz_no` 成功提交后，原样重送（规范化请求哈希相同）返回
+  **同一份最初凭据**（HTTP 200，体上 `idempotent:true`，`op_id`/票号/金额不变，
+  不产生第二套票与分摊）；同一 `biz_no` 但请求内容不同 →
+  `409 biz_no_content_conflict`，错误体带回 `original_voucher`。
+  `GET /api/ticket-ops/{biz_no}` 可随时取回最初凭据与原始请求。
+- **并发先后**：所有 POST 经进程级 `WRITE_LOCK` 串行化 + 单 SQLite 事务；
+  核销、改退、余额争用的结果都能按完整办理的提交先后解释
+  （`demo_tickets.py` ⑪ 用真实线程 + Barrier 并发交回同一张票，恰一成一败）。
+- **重启续存**：全部状态在 SQLite；杀进程重启后凭据、票状态、资助桶余额原样可查可写
+  （`demo_tickets.py` ⑫ 含重启后核销）。
+
+### 结算凭据（voucher）逐票核对结构
+
+`POST /api/tickets/operate` 首次成功返回 `201`（重送 `200`），顶层即凭据，关键字段：
+
+- `biz_no / op_id / kind(purchase|refund|change) / accepted_at_utc / group`；
+- `cash_settlement`：`new_self_cents`、`returned_self_cents`、`net_cents`、
+  `collect_cents`（补收）、`refund_cents`（退还）、`max_self_charge_cents`、
+  `authorized`、`summary`；
+- `new_tickets[]`：每张新票 `ticket_no / line_no / sheet_id / sheet_no / sheet_title /
+  face_price_cents / grant_lines[{grant_id,grant_no,amount_cents}] /
+  grant_total_cents / self_cents`；
+- `returned_tickets[]`：每张交回旧票同样给出**原出票时的完整分摊**
+  （`settlement_lines` / `grant_lines` / `self_cents`）与 `returned_at`；
+- `grant_settlements[]`：每笔相关资助 `expired_at_accept`、`initial_cents`、
+  `old_held_cents`（本次交回占用 r）、`balance_before_cents`（原可用余额 b）、
+  `usable_cap_cents`、`new_used_cents`（u）、`reused_returned_cents`、
+  `used_balance_cents`、`returned_to_grant_cents`（归还）、
+  办理后 `used_on_valid_after_cents / used_on_checked_in_after_cents /
+  available_after_cents / expired_unused_after_cents`；
+- `totals` 与 `allocation_rule`（写明排序口径）。
+
+### 财务/票务查询口径（桶恒等）
+
+对每笔资助，按查询时刻 `at`（GET 用服务当前 UTC）判定到期后：
+
+```
+initial_cents = used_on_valid_cents + used_on_checked_in_cents
+              + available_cents + expired_unused_cents
+```
+
+- `used_on_valid_cents`：仍挂在 `valid`（有效未核销）票上的资助额——这些票将来可被交回；
+- `used_on_checked_in_cents`：挂在 `checked_in` 票上的资助额——核销后结算冻结、永不退回；
+- 未到期：`available_cents = initial − used_live`，`expired_unused_cents = 0`；
+- 已到期：`available_cents = 0`（自由余额不可再用；仅“某次办理中被交回的票上的该笔金额”
+  可在该次改办内沿用），`expired_unused_cents = initial − used_live`
+  （含到期时未用余额与到期后改办中没用完而归还的交回款）。
+
+票视图 `GET /api/tickets/{ticket_no}` 给出 `status`、派生 `entry_state`
+（`admissible/checked_in/returned`）、场次、完整 `lines`、`grant_total_cents/self_cents`、
+`issued_biz_no/returned_biz_no`、核销时刻与核销场次。
+
+### HTTP 接口（前缀 `/api/ticket-groups`、`/api/grants`、`/api/tickets`、`/api/ticket-ops`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/ticket-groups` | 登记团体 `{code?,name,note?}`（code 可自动）；201 返回团体视图 |
+| GET | `/api/ticket-groups` | 全部团体（含 grants/tickets/finance_summary） |
+| GET | `/api/ticket-groups/{id}` | 单团体：资助台账、全部票、`finance_summary` 计数与金额桶 |
+| POST | `/api/ticket-groups/{id}/grants` | 登记资助 `{grant_no?,amount_cents,expires_at,sheet_ids[]? ,sheet_nos[]?,note?}`；场次必须是现有放映单 |
+| GET | `/api/grants[?group_id=]` | 全部（或某团体）资助的实时财务视图（到期标记 + 四桶 + 适用场次） |
+| GET | `/api/grants/{grant_no}` | 单笔资助财务视图 |
+| POST | `/api/tickets/operate` | **出票/改退/退款统一办理**（body 见上；biz_no 幂等；首成 201，重送 200 `idempotent:true`，冲突 409） |
+| GET | `/api/tickets[?group_id=&status=&sheet_id=]` | 票清单（含当前入场状态与分摊） |
+| GET | `/api/tickets/{ticket_no}` | 单票当前入场状态与逐笔结算 |
+| POST | `/api/tickets/{ticket_no}/checkin` | 票务核销登记 `{sheet_id?|sheet_no?}`；必须与票上场次一致，否则 `409 checkin_sheet_mismatch`；已核销重复登记幂等；已交回 `409 ticket_returned_no_entry` |
+| GET | `/api/ticket-ops/{biz_no}` | 取回该业务号最初结算凭据（含原始请求） |
+
+常见错误码（HTTP 状态 + JSON `error`）：`missing_biz_no/missing_group/empty_operation/
+duplicate_line_no/bad_amount/bad_price/missing_sheet/sheet_not_found(404)/
+group_not_found(404)/ticket_not_found(404)/grant_not_found(404)/op_not_found(404)/
+group_code_conflict(409)/grant_no_conflict(409)/ticket_group_mismatch(409)/
+ticket_already_checked_in(409)/ticket_already_returned(409)/ticket_not_returnable(409)/
+checkin_sheet_mismatch(409)/ticket_returned_no_entry(409)/
+self_charge_exceeds_authorization(409)/biz_no_content_conflict(409)`。
+
+### HTTP 用法示例（服务默认 127.0.0.1:8731；演示用 8743）
+
+```bash
+# 1) 建团体、登记一笔限定两场、30 秒后到期的资助（金额单位：分）
+curl -s -X POST localhost:8731/api/ticket-groups -H 'Content-Type: application/json' \
+  -d '{"code":"GRP-XC-01","name":"星辰实验小学团"}'
+curl -s -X POST localhost:8731/api/ticket-groups/1/grants -H 'Content-Type: application/json' \
+  -d '{"grant_no":"ZZ-EXPIRE-01","amount_cents":20000,
+       "expires_at":"2026-12-07T12:00:00+00:00","sheet_ids":[1,2]}'
+
+# 2) 到期前出旧票：正价 30000，资助 20000 + 自付 10000，授权最多补收 100000
+curl -s -X POST localhost:8731/api/tickets/operate -H 'Content-Type: application/json' \
+  -d '{"biz_no":"BIZ-OLD-EX","group_id":1,
+       "new_tickets":[{"line_no":1,"sheet_id":1,"face_price_cents":30000}],
+       "max_self_charge_cents":100000}'
+
+# 3) 到期后改到资助指定的新场（sheet_id=2），交回旧票：
+#    到期资助沿用旧票上的 20000；新票 25000 = 资助 20000 + 自付 5000；
+#    新自付 5000 - 旧自付凭据 10000 => 本次退还 5000
+curl -s -X POST localhost:8731/api/tickets/operate -H 'Content-Type: application/json' \
+  -d '{"biz_no":"BIZ-CHANGE-MAIN","group_id":1,
+       "new_tickets":[{"line_no":1,"sheet_id":2,"face_price_cents":25000}],
+       "return_ticket_nos":["LP-20261207-0001-L01"],"max_self_charge_cents":100000}'
+
+# 4) 原样重送同一 biz_no -> 200 同一份凭据；同号改金额 -> 409
+curl -s -X POST localhost:8731/api/tickets/operate -H 'Content-Type: application/json' \
+  -d '上面完全相同的请求'
+curl -s localhost:8731/api/ticket-ops/BIZ-CHANGE-MAIN
+
+# 5) 票务核销（核对场次）与财务台账
+curl -s -X POST localhost:8731/api/tickets/LP-20261207-0004-L01/checkin \
+  -H 'Content-Type: application/json' -d '{"sheet_id":2}'
+curl -s 'localhost:8731/api/grants?group_id=1'
+curl -s localhost:8731/api/tickets/LP-20261207-0004-L01
+```
+
+### 可复跑示例剧情（`demo_tickets.py`，67 项真实 HTTP 断言）
+
+`python3 -I demo_tickets.py` 会自动起服务（端口 8743，独立库
+`demo_ticket_data/theater_tickets.db`，每次删除重建），完整演出：
+
+1. 用剪辑域接口造 valid 交片、用放映控制接口建 `XF-TK-OLD/NEW/OTHER` 三张放映单
+   作为场次，登记团体；
+2. 登记一笔 **5 秒后到期**、适用 OLD+NEW 的资助，到期前出旧票
+   （资助 20000 + 自付 10000）；轮询确认到期；
+3. 再登记两笔长期资助并出三行票，验证多资助共同支付与
+   “到期时刻/编号/行号”字典序 tie-break；
+4. 核销核对场次（错场 409、重复幂等、已核销保留结算）；
+5. **失败与重送结果**：交回已核销票 409 且余额/票/业务号全原状；
+   补收超授权 409 无写入，同号放大授权重试成功；
+6. **到期资助随旧票改到合格 NEW 场**：20000 到期款直接沿用、新票自付 5000、
+   抵旧票自付 10000 后退还 5000；凭据与四桶台账逐笔核对；
+7. 成功号原样重送返回同一凭据、同号改内容 409 冲突、GET 凭据可取；
+8. 不同次出票的 m2 与 c1 合并改办、自付款全额相抵；
+9. 两线程 Barrier 并发交回同一张票，恰一成一败，按提交先后可解释；
+10. **杀进程重启**后 8 张票/资助桶/凭据原样，重启后核销成功且结算保留；
+11. 财务桶恒等核对 + 旧剪辑域/放映控制接口回归。
+
+核心规则另有 19 项单元测试 `test_tickets.py`（临时 SQLite、可注入受理时刻做
+到期边界测试、分配器与独立暴力枚举对拍、原子性/幂等/重启新连接）。
+
 ## 演示剧情（demo.py，30 项断言）
 
 1. 两台机各自单剪全部合法；无切点跨度内连切被拒，登记切点后换镜合法（对照）。
@@ -181,10 +399,13 @@ python3 -I test_show.py
 ## 目录
 
 ```
-schema.sql     SQLite 表结构（剪辑域版本/历史表 + 放映控制 单/修订/输出/就绪/放映/许可表）
-server.py      HTTP 后端 + 约束解算器 + 放映控制状态机（约 1400 行，零第三方依赖）
+schema.sql     SQLite 表结构（剪辑域版本/历史表 + 放映控制 单/修订/输出/就绪/放映/许可表
+               + 团体联票 团体/资助/适用场次/办理/票/结算分摊表）
+server.py      HTTP 后端 + 约束解算器 + 放映控制状态机 + 团体联票结算与字典序分摊（零第三方依赖）
 demo.py        剪辑约束真实 HTTP 端到端演示与断言（30 项）
 demo_show.py   放映控制真实 HTTP 演示：换单/竞争/中止分时释放/重启（60 项）
+demo_tickets.py 团体联票真实 HTTP 演示：到期迁移/失败重试/幂等冲突/跨次合办/并发/重启（67 项）
 test_rules.py  剪辑核心规则单元测试
 test_show.py   放映控制分配/幂等/中止/迟到消息/续存单元测试（9 项）
+test_tickets.py 团体联票/资助分摊/到期边界/原子性/幂等/对拍单元测试（19 项）
 ```

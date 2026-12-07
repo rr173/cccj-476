@@ -300,3 +300,90 @@ CREATE INDEX IF NOT EXISTS idx_readiness_sheet_rev
 CREATE INDEX IF NOT EXISTS idx_assignment_device_open
     ON screening_assignments(device_id, state);
 CREATE INDEX IF NOT EXISTS idx_screenings_sheet ON screenings(sheet_id);
+
+-- ====================================================================
+-- 团体巡展联票 + 资助结算（票务 / 财务同一份可核对凭据）
+-- 场次编号直接沿用放映单 show_sheets（id / sheet_no）；
+-- 所有金额一律整数分；自付款只在本地记账，不接外部支付。
+-- ====================================================================
+
+-- 团体（学校团 / 社区团 ……）
+CREATE TABLE IF NOT EXISTS ticket_groups (
+    id          INTEGER PRIMARY KEY,
+    code        TEXT NOT NULL UNIQUE,          -- 团体编号，如 GRP-XINGCHEN
+    name        TEXT NOT NULL,                 -- 团体名称
+    note        TEXT,
+    created_at  TEXT NOT NULL
+);
+
+-- 资助（赞助款）：一个团体可登记多笔；每笔有编号、初始金额、适用场次、UTC 到期时刻
+CREATE TABLE IF NOT EXISTS ticket_grants (
+    id             INTEGER PRIMARY KEY,
+    grant_no       TEXT NOT NULL UNIQUE,      -- 资助编号，如 ZZ-2026-0001
+    group_id       INTEGER NOT NULL REFERENCES ticket_groups(id),
+    amount_cents   INTEGER NOT NULL CHECK (amount_cents >= 0),  -- 初始金额（分）
+    expires_at     TEXT NOT NULL,             -- UTC ISO8601；受理时刻 >= 到期时刻即已到期（含时刻点）
+    note           TEXT,
+    created_at     TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_grants_group ON ticket_grants(group_id);
+
+-- 每笔资助适用的场次（= 放映单）；多对多
+CREATE TABLE IF NOT EXISTS ticket_grant_sheets (
+    grant_id  INTEGER NOT NULL REFERENCES ticket_grants(id),
+    sheet_id  INTEGER NOT NULL REFERENCES show_sheets(id),
+    PRIMARY KEY (grant_id, sheet_id)
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_grant_sheets_sheet ON ticket_grant_sheets(sheet_id);
+
+-- 一次出票 / 改退办理（业务号 biz_no 为客户端幂等键；成功办理的凭据原样留存）
+CREATE TABLE IF NOT EXISTS ticket_ops (
+    id            INTEGER PRIMARY KEY,
+    biz_no        TEXT NOT NULL UNIQUE,        -- 业务号：重送返回最初凭据；同号改内容报冲突
+    group_id      INTEGER NOT NULL REFERENCES ticket_groups(id),
+    kind          TEXT NOT NULL,               -- purchase 只出新票 / refund 只交回旧票 / change 两者
+    request_hash  TEXT NOT NULL,               -- 规范化请求 SHA-256（同号内容比对）
+    request_json  TEXT NOT NULL,               -- 原始请求留档
+    voucher_json  TEXT NOT NULL,               -- 最初结算凭据（逐票分摊 + 补收/退款 + 归还资助）
+    accepted_at   TEXT NOT NULL,               -- 服务受理时刻（资助到期判定基准）
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_ticket_ops_group ON ticket_ops(group_id);
+
+-- 团体联票：一张票对应一个场次（放映单）；行号是办理请求内的新票行号
+CREATE TABLE IF NOT EXISTS tickets (
+    id                 INTEGER PRIMARY KEY,
+    ticket_no          TEXT NOT NULL UNIQUE,   -- 票号，如 LP-20261207-0007-L01
+    group_id           INTEGER NOT NULL REFERENCES ticket_groups(id),
+    line_no            INTEGER NOT NULL,       -- 请求内新票行号（并列比较按它升序）
+    sheet_id           INTEGER NOT NULL REFERENCES show_sheets(id),
+    face_price_cents  INTEGER NOT NULL CHECK (face_price_cents >= 0),  -- 正票价（分）
+    status             TEXT NOT NULL DEFAULT 'valid',
+                       -- valid       有效且未核销（可入场、可被改退交回）
+                       -- checked_in  观众已核销（保留原结算，不可再交回）
+                       -- returned    已在改退中交回（失去入场资格；原结算行留痕可核对）
+    checked_in_at      TEXT,
+    checkin_sheet_id   INTEGER REFERENCES show_sheets(id),
+    issued_op_id       INTEGER NOT NULL REFERENCES ticket_ops(id),
+    created_at         TEXT NOT NULL,
+    returned_op_id      INTEGER REFERENCES ticket_ops(id),
+    returned_at        TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_tickets_group_status ON tickets(group_id, status);
+CREATE INDEX IF NOT EXISTS idx_tickets_sheet ON tickets(sheet_id);
+CREATE INDEX IF NOT EXISTS idx_tickets_issued_op ON tickets(issued_op_id);
+
+-- 票的结算分摊（append-only）：出票时写入；旧票交回后这些行仍保留，
+-- 资助“仍用于有效票/已核销票”的金额由这些行按 tickets.status 汇总得到。
+-- source_kind='grant' 时 grant_id 必填；'self' 为本地自付款记账。
+CREATE TABLE IF NOT EXISTS ticket_settlement_lines (
+    id            INTEGER PRIMARY KEY,
+    ticket_id     INTEGER NOT NULL REFERENCES tickets(id),
+    op_id         INTEGER NOT NULL REFERENCES ticket_ops(id),
+    source_kind   TEXT NOT NULL CHECK (source_kind IN ('grant','self')),
+    grant_id      INTEGER REFERENCES ticket_grants(id),
+    amount_cents  INTEGER NOT NULL CHECK (amount_cents > 0),
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tsl_ticket ON ticket_settlement_lines(ticket_id);
+CREATE INDEX IF NOT EXISTS idx_tsl_grant ON ticket_settlement_lines(grant_id);

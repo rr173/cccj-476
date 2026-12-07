@@ -13,8 +13,13 @@ THEATER_HOST=0.0.0.0 THEATER_PORT=9000 THEATER_DB=/path/to/theater.db python3 -I
 # 真实 HTTP 端到端演示（自动起服务、建数据、断言、关服务）
 python3 -I demo.py
 
+# 放映控制（三屏同单开场）真实 HTTP 演示：换单 / 跨单抢设备 / 中止分时释放 / 重启续存
+python3 -I demo_show.py
+
 # 领域规则单元测试（临时 SQLite，不起 HTTP）
 python3 -I test_rules.py
+# 放映控制状态机单元测试（分配/幂等/中止/迟到消息/新连接续存）
+python3 -I test_show.py
 ```
 
 ## 帧轴模型
@@ -70,6 +75,98 @@ python3 -I test_rules.py
 - `/api/solve` 生成交片单（valid 或 blocked + 原因）
 - `/api/validate-plan` 校验外部剪辑方案（偏移漂移、切点、签认、隐私、停权）
 
+## 放映控制（巡展现场三屏同单开场）
+
+在剪辑约束后端之上新增的现场放映子系统：**主屏、字幕屏、听障辅助终端按同一张放映单开场**。
+服务端不碰媒体——每个必需输出只登记**媒体包摘要**（`package_digest`），媒体包由设备自行准备；
+放映单沿用剪辑域**现有 `status='valid'` 的交片编号**（`deliverables.id`）。
+
+### 领域模型与不变量
+
+- **放映单 `show_sheets`**：单号（如 `XF-20261207-0001`）、有效交片、状态
+  `draft → released → aborting → closed`。
+- **修订 `show_revisions` + `show_outputs` + `show_output_candidates`**：一张单可有多个修订
+  （`revision` 从 1 递增），每个修订自带“必需输出（`output_key`/标签/包摘要）+ 候选播放设备”。
+  **放行前可以换单（追加修订）；就绪报告按 单×修订×输出×包摘要 存储，只对所报告的原修订有效。**
+  放行后修订冻结——再换单返回 `409 sheet_released_cannot_revise`，**换节目必须另开一张单**。
+- **播放设备 `playback_devices`**：与剪辑域 `cameras`（拍摄机位）是两类实体；设备可对多张单、
+  多个修订预载并报告就绪（`device_readiness` 唯一键含全部作用域）。
+- **放映操作 `screenings` + 分配/许可 `screening_assignments`**：一次放行生成一条 screening，
+  每个输出一条分配和一个全局唯一的**开播许可编号**（如 `SC-20261207-0001-P01`）。
+  - 放行时对当前修订做“输出→设备”的二分图匹配：候选必须**属于该输出候选、对本修订本包报告就绪、
+    当前空闲**；同一设备在整组中只担任一个输出。
+  - **完整匹配才在一个事务里一次占住整组**并固定设备与包；任一输出卡住则返回 `409 allocation_failed`
+    且不写任何 screening/分配（**没有半组占用**）。
+  - 对已放行修订重试 `POST .../release`：返回**同一条 screening、同一份许可安排**（`idempotent:true`）。
+  - 设备占用由分配状态推导：`pending / granted / abort_pending_confirm` 为占用中；
+    `abort_revoked / finished` 已解除。因此**不同放映单并发争同一台设备**由同一套占用判定串行裁决
+    （所有写请求经全局 `WRITE_LOCK` + 单 SQLite 事务）。
+- **许可投递与中止分时释放**（关键时序）：
+  - 设备 `GET .../poll` 取当前指令；重试永远拿到**同一个 `permit_no`**，设备按编号去重执行。
+  - 许可首次随轮询响应发出时即置 `served=1` 并提交（响应写出在同一把锁内）；
+    **响应丢失也按“可能已经到达设备”处理**。
+  - 值班员 `POST .../abort` 时逐条分配处置：
+    - `pending`（**尚未发出**）→ `abort_revoked`：许可立即收回、**设备立即释放**，可马上交给下一场；
+    - `granted`（**可能已到达**）→ `abort_pending_confirm`：放映单进入 `aborting`，
+      **设备仍占用**，直到设备轮询收到 `abort`、停映并在本地保证该许可今后不能启动
+      （即使迟到的开播消息到达），再 `POST .../finish` 确认结束才释放。
+  - 正常播完可逐台 `finish(outcome=completed)`；一台释放后即可服务下一场；
+    **原单等该 screening 全部占用解除才置 `closed` 收尾**（中止路径全部解除则 screening=`aborted`）。
+  - `finish` 按 `permit_no` 精确定位所属分配并校验设备归属；重复/迟到结束只幂等回原操作状态，
+    **不会触碰该设备此后的新分配**。迟到的旧修订就绪只落旧修订行，不影响新修订。
+  - 全部状态落 SQLite：**服务重启后原放行结果、许可编号与尚未解除的占用原样沿用**
+    （`demo_show.py` 在 `abort_pending_confirm` 状态下杀进程重启并复验）。
+
+### HTTP 接口（前缀 `/api/show`；另提供扁平别名 `/api/sheets`、`/api/playback-devices`、`/api/permits`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| GET | `/api/show/overview` | 全部设备（含 `occupied_by`）、放映单、进行中 screening |
+| POST | `/api/show/devices` | 登记播放设备 `{code?,name,kind?}`（code 可自动生成） |
+| GET | `/api/show/devices` | 设备清单与当前占用 |
+| GET | `/api/show/devices/{id}` | 单台设备视图 |
+| POST | `/api/show/devices/{id}/readiness` | 就绪报告 `{sheet_id, revision?, output_key, package_digest, ready?}`；revision 缺省取单当前修订 |
+| GET | `/api/show/devices/{id}/poll` | 设备轮询：`{action:"start\|abort\|idle", permit:{...}}`；重试同一份许可，首次发出记 served |
+| POST | `/api/show/devices/{id}/finish` | 确认结束 `{permit_no, outcome:"completed\|aborted"}`；重复幂等，逐台释放并可能收尾整单 |
+| GET | `/api/show/permits/{permit_no}` | 按许可编号查同一许可与当前指令（`start/abort/revoked/ended`） |
+| POST | `/api/show/sheets` | 建放映单 `{sheet_no?,title?,deliverable_id,outputs:[{output_key,label,package_digest,candidate_device_ids}]}`；交片必须 valid |
+| GET | `/api/show/sheets` | 放映单清单（含最近 screening 状态） |
+| GET | `/api/show/sheets/{id}` / `.../status` | **值班员可读状态**：当前修订规格、每个输出每台候选的就绪/包摘要/占用原因、已固定分配与许可实时状态、`blocking_summary` |
+| POST | `/api/show/sheets/{id}/revisions` | 放行前换单（追加修订）；已放行返回 409 |
+| POST | `/api/show/sheets/{id}/release` | 放行当前修订：新放行 `201`；失败 `409 allocation_failed`（body 含 `blocking.stuck_outputs/busy_devices/outputs`）；重试已放行修订 `200 idempotent` |
+| POST | `/api/show/sheets/{id}/abort` | 中止：返回 `abort_disposition.released_immediately[]` 与 `awaiting_confirmation[]` |
+
+路径动作另有短别名：`.../devices/{id}/ready|end`、`.../sheets/{id}/release|go`、
+`.../abort|cancel|stop`、`.../status|state`。
+
+### 值班员排障读法
+
+`GET /api/show/sheets/{id}/status` 中每个输出的 `candidates[].reasons[].code`：
+
+- `readiness_missing`：设备未按本修订/输出/包摘要报告就绪；
+- `package_digest_mismatch`：设备报告的包摘要与本输出要求不一致（包没备对）；
+- `readiness_reported_not_ready`：设备明确报告未就绪；
+- `device_inactive`：设备已停用；
+- `device_busy`：设备被另一张单的某条许可占用，`held_by` 给出对方单号、放映号、许可号与占用态
+  （`pending/granted` 为放映中，`abort_pending_confirm` 为中止后等确认）；
+- 输出级 `no_ready_candidate / all_candidates_busy / matching_conflict / no_candidate_devices`
+  汇总“卡住的输出”；`blocking_summary.ready_to_release` 表示当前修订是否可立即放行。
+
+### 演示剧情（demo_show.py，60 项断言，真实 HTTP + 线程 + 重启）
+
+1. 用剪辑域接口造出两张真实 `valid` 交片，登记 5 台模拟设备（含一台跨角色多功能终端）。
+2. 建 `XF-TOUR-A` v1 后换修订 v2（主屏包摘要 `main-A-v1 → main-A-v2`）：旧 v1 就绪不满足 v2，
+   放行 409 且无 screening；按 v2 重新报告后放行，固定 `M1/S1/H1` 与包；重复放行返回原安排；
+   轮询重试同许可、设备本地按编号去重；三台逐台确认结束，最后一台才让单 closed；放行后换修订被拒。
+3. `XF-RACE-1/2` 各只有一个候选 `D-MULTI`，两个线程用 Barrier 同时 POST release：
+   恰一成一败；败方 409 中可查到 `D-MULTI` 被胜方许可占用；胜方结束后败方重试成功。
+4. `XF-ABORT` 两输出分别只候选 `D-MAIN-1`（先轮询取得许可）与 `D-SUB-1`（中止前不轮询）：
+   中止后 `D-SUB-1` 许可立即 revoked、设备当场用于下一场 `XF-NEXT-SUB`；
+   `D-MAIN-1` 进入等待确认，期间**重启服务**，状态/许可/占用原样保留，N2 仍被拒；
+   设备重启后轮询仍收同一 abort、拉黑许可，确认结束后 `XF-NEXT-MAIN` 才放行；
+   旧许可的重复 finish / 迟到 start 均不影响新占用。
+5. 收尾核对：6 张单全部 `closed`、无 active/aborting screening、无设备占用；旧剪辑域接口与 `demo.py` 不受影响。
+
 ## 演示剧情（demo.py，30 项断言）
 
 1. 两台机各自单剪全部合法；无切点跨度内连切被拒，登记切点后换镜合法（对照）。
@@ -84,8 +181,10 @@ python3 -I test_rules.py
 ## 目录
 
 ```
-schema.sql     SQLite 表结构（含版本列与历史表）
-server.py      HTTP 后端 + 约束解算器（约 900 行，零第三方依赖）
-demo.py        真实 HTTP 端到端演示与断言
-test_rules.py  核心规则单元测试
+schema.sql     SQLite 表结构（剪辑域版本/历史表 + 放映控制 单/修订/输出/就绪/放映/许可表）
+server.py      HTTP 后端 + 约束解算器 + 放映控制状态机（约 1400 行，零第三方依赖）
+demo.py        剪辑约束真实 HTTP 端到端演示与断言（30 项）
+demo_show.py   放映控制真实 HTTP 演示：换单/竞争/中止分时释放/重启（60 项）
+test_rules.py  剪辑核心规则单元测试
+test_show.py   放映控制分配/幂等/中止/迟到消息/续存单元测试（9 项）
 ```

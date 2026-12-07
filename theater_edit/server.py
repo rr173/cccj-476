@@ -27,9 +27,10 @@ def now_iso():
 
 
 def connect():
-    conn = sqlite3.connect(DB_PATH)
+    conn = sqlite3.connect(DB_PATH, timeout=10)
     conn.row_factory = sqlite3.Row
     conn.execute("PRAGMA foreign_keys = ON")
+    conn.execute("PRAGMA busy_timeout = 10000")
     return conn
 
 
@@ -453,6 +454,707 @@ def create_deliverable(conn):
     return did, status, results
 
 
+# ---------------------------------------------------------------- 放映控制
+# 现场三屏（主屏 / 字幕屏 / 听障辅助终端）按同一张放映单开场。
+# 关键不变量：
+#   1) 放行 = 对某张单的“当前修订”做一次整组匹配，完整分配才一次性占住整组；
+#   2) 设备占用由 screening_assignments 的未解除状态推导，跨单竞争由此判定；
+#   3) 许可按 permit_no 幂等；轮询首次发出即记 served（响应丢失按可能已到达）；
+#   4) 中止时未发出许可立即收回并释放设备，已发出许可等设备结束确认才释放；
+#   5) 所有结束/就绪消息按其携带的 permit_no / 单-修订-输出 作用于所属操作，
+#      重复消息幂等，迟到消息不会触碰新单或新占用。
+OPEN_ASSIGNMENT_STATES = ("pending", "granted", "abort_pending_confirm")
+TERMINAL_ASSIGNMENT_STATES = ("abort_revoked", "finished")
+
+
+class ShowControlError(Exception):
+    """放映控制的结构化业务错误（直接以给定 code/payload 返回 HTTP）。"""
+
+    def __init__(self, code, payload):
+        super().__init__(json.dumps(payload, ensure_ascii=False))
+        self.code = code
+        self.payload = payload
+
+
+def _show_ts_date():
+    return datetime.now(timezone.utc).strftime("%Y%m%d")
+
+
+def _get_sheet(conn, sid):
+    row = conn.execute("SELECT * FROM show_sheets WHERE id=?", (sid,)).fetchone()
+    if row is None:
+        raise ApiError(404, f"放映单 {sid} 不存在")
+    return row
+
+
+def _require_valid_deliverable(conn, did):
+    d = conn.execute("SELECT * FROM deliverables WHERE id=?", (did,)).fetchone()
+    if d is None:
+        raise ApiError(404, f"交片编号 {did} 不存在")
+    if d["status"] != "valid":
+        raise ApiError(400, {"error": "deliverable_not_valid",
+                             "message": f"放映单只能沿用有效交片（status=valid），"
+                                        f"交片 #{did} 当前状态为 {d['status']}",
+                             "deliverable_id": did, "deliverable_status": d["status"]})
+    return d
+
+
+def _validate_output_specs(conn, outputs):
+    if not isinstance(outputs, list) or not outputs:
+        raise ApiError(400, "outputs 必须是非空数组，每个必需输出一项")
+    seen, norm = set(), []
+    for i, o in enumerate(outputs):
+        if not isinstance(o, dict):
+            raise ApiError(400, f"outputs[{i}] 必须是 JSON 对象")
+        key = str(o.get("output_key") or "").strip()
+        label = str(o.get("label") or "").strip()
+        digest = str(o.get("package_digest") or "").strip()
+        cands = o.get("candidate_device_ids")
+        if not key:
+            raise ApiError(400, f"outputs[{i}] 缺少 output_key")
+        if key in seen:
+            raise ApiError(400, f"output_key 重复: {key}")
+        seen.add(key)
+        if not digest:
+            raise ApiError(400, f"输出 {key} 缺少 package_digest（媒体包摘要）")
+        if not isinstance(cands, list) or not cands:
+            raise ApiError(400, f"输出 {key} 至少需要一个 candidate_device_ids")
+        cids = []
+        for c in cands:
+            cid = int(c)
+            if cid not in cids:
+                cids.append(cid)
+        for cid in cids:
+            if conn.execute("SELECT 1 FROM playback_devices WHERE id=?", (cid,)).fetchone() is None:
+                raise ApiError(404, f"候选播放设备不存在: {cid}（输出 {key}）")
+        norm.append({"output_key": key, "label": label or key,
+                     "package_digest": digest, "candidate_device_ids": cids,
+                     "sort_order": i})
+    return norm
+
+
+def _insert_outputs(conn, revision_id, outputs):
+    for o in outputs:
+        oid = conn.execute(
+            "INSERT INTO show_outputs(revision_id,output_key,label,package_digest,sort_order) "
+            "VALUES(?,?,?,?,?)",
+            (revision_id, o["output_key"], o["label"], o["package_digest"],
+             o["sort_order"])).lastrowid
+        conn.executemany(
+            "INSERT INTO show_output_candidates(output_id,device_id) VALUES(?,?)",
+            [(oid, cid) for cid in o["candidate_device_ids"]])
+
+
+def show_create_device(conn, d):
+    name = str(d.get("name") or "").strip()
+    if not name:
+        raise ApiError(400, "缺少设备 name")
+    code = str(d.get("code") or "").strip()
+    if not code:
+        n = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM playback_devices").fetchone()[0]
+        code = f"DEV-{n:04d}"
+    if conn.execute("SELECT 1 FROM playback_devices WHERE code=?", (code,)).fetchone():
+        raise ApiError(409, f"播放设备编号已存在: {code}")
+    cur = conn.execute(
+        "INSERT INTO playback_devices(code,name,kind,active,created_at) VALUES(?,?,?,1,?)",
+        (code, name, d.get("kind"), now_iso()))
+    conn.commit()
+    return show_device_view(conn, cur.lastrowid)
+
+
+def _open_occupation(conn, device_id):
+    """该设备当前未解除的占用（至多一条；分配规则保证）。"""
+    return conn.execute(
+        "SELECT a.id AS assignment_id, a.permit_no, a.state, a.output_key, "
+        "a.package_digest, a.screening_id, s.screening_no, s.status AS screening_status, "
+        "s.abort_requested_at AS screening_abort_at, sh.id AS sheet_id, sh.sheet_no, "
+        "sh.title AS sheet_title, sh.status AS sheet_status "
+        "FROM screening_assignments a "
+        "JOIN screenings s ON s.id=a.screening_id "
+        "JOIN show_sheets sh ON sh.id=s.sheet_id "
+        "WHERE a.device_id=? AND a.state IN ('pending','granted','abort_pending_confirm') "
+        "ORDER BY a.id DESC LIMIT 1", (device_id,)).fetchone()
+
+
+def _busy_holder(occ):
+    if occ is None:
+        return None
+    return {"assignment_id": occ["assignment_id"], "permit_no": occ["permit_no"],
+            "state": occ["state"], "output_key": occ["output_key"],
+            "package_digest": occ["package_digest"], "screening_id": occ["screening_id"],
+            "screening_no": occ["screening_no"], "screening_status": occ["screening_status"],
+            "sheet_id": occ["sheet_id"], "sheet_no": occ["sheet_no"],
+            "sheet_title": occ["sheet_title"], "sheet_status": occ["sheet_status"]}
+
+
+def show_device_view(conn, did):
+    row = conn.execute("SELECT * FROM playback_devices WHERE id=?", (did,)).fetchone()
+    if row is None:
+        raise ApiError(404, f"播放设备 {did} 不存在")
+    dev = dict(row)
+    occ = _open_occupation(conn, did)
+    dev["occupied_by"] = _busy_holder(occ)
+    return dev
+
+
+def show_list_devices(conn):
+    return [show_device_view(conn, r["id"])
+            for r in conn.execute("SELECT id FROM playback_devices ORDER BY id")]
+
+
+def show_create_sheet(conn, d):
+    if d.get("deliverable_id") is None:
+        raise ApiError(400, "缺少字段: deliverable_id（沿用现有有效交片编号）")
+    did = int(d["deliverable_id"])
+    _require_valid_deliverable(conn, did)
+    outputs = _validate_output_specs(conn, d.get("outputs"))
+    sheet_no = str(d.get("sheet_no") or "").strip()
+    if sheet_no:
+        if conn.execute("SELECT 1 FROM show_sheets WHERE sheet_no=?", (sheet_no,)).fetchone():
+            raise ApiError(409, f"放映单号已存在: {sheet_no}")
+    else:
+        n = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM show_sheets").fetchone()[0]
+        sheet_no = f"XF-{_show_ts_date()}-{n:04d}"
+    ts = now_iso()
+    sid = conn.execute(
+        "INSERT INTO show_sheets(sheet_no,title,deliverable_id,status,current_revision,"
+        "created_at,note) VALUES(?,?,?,'draft',1,?,?)",
+        (sheet_no, d.get("title"), did, ts, d.get("note"))).lastrowid
+    rid = conn.execute(
+        "INSERT INTO show_revisions(sheet_id,revision,deliverable_id,reason,created_at) "
+        "VALUES(?,1,?,?,?)", (sid, did, d.get("revision_reason") or "建单（修订 v1）", ts)).lastrowid
+    _insert_outputs(conn, rid, outputs)
+    conn.commit()
+    return sheet_status_view(conn, sid)
+
+
+def show_add_revision(conn, sid, d):
+    """放行前换单：追加修订。就绪只对所报告的修订有效。"""
+    sheet = _get_sheet(conn, sid)
+    if sheet["status"] != "draft":
+        raise ShowControlError(409, {
+            "error": "sheet_released_cannot_revise",
+            "message": f"放映单 {sheet['sheet_no']} 已放行（状态 {sheet['status']}），"
+                       "放行后不能换单/换修订；换节目请另开一张放映单。",
+            "sheet_id": sid, "sheet_no": sheet["sheet_no"], "status": sheet["status"]})
+    did = int(d.get("deliverable_id", sheet["deliverable_id"]))
+    _require_valid_deliverable(conn, did)
+    outputs = _validate_output_specs(conn, d.get("outputs"))
+    rev = sheet["current_revision"] + 1
+    ts = now_iso()
+    conn.execute(
+        "INSERT INTO show_revisions(sheet_id,revision,deliverable_id,reason,created_at) "
+        "VALUES(?,?,?,?,?)", (sid, rev, did, d.get("reason") or f"放行前换单（修订 v{rev}）", ts))
+    rid = conn.execute("SELECT id FROM show_revisions WHERE sheet_id=? AND revision=?",
+                       (sid, rev)).fetchone()["id"]
+    _insert_outputs(conn, rid, outputs)
+    conn.execute("UPDATE show_sheets SET current_revision=?, deliverable_id=? WHERE id=?",
+                 (rev, did, sid))
+    conn.commit()
+    return sheet_status_view(conn, sid)
+
+
+def show_report_readiness(conn, did, d):
+    dev = conn.execute("SELECT * FROM playback_devices WHERE id=?", (did,)).fetchone()
+    if dev is None:
+        raise ApiError(404, f"播放设备 {did} 不存在")
+    sid = d.get("sheet_id")
+    key = d.get("output_key")
+    digest = str(d.get("package_digest") or "").strip()
+    if sid is None or not key or not digest:
+        raise ApiError(400, "缺少 sheet_id / output_key / package_digest")
+    sid = int(sid)
+    sheet = _get_sheet(conn, sid)
+    rev = int(d.get("revision") or sheet["current_revision"])
+    rev_row = conn.execute("SELECT id FROM show_revisions WHERE sheet_id=? AND revision=?",
+                           (sid, rev)).fetchone()
+    if rev_row is None:
+        raise ApiError(404, f"放映单 {sheet['sheet_no']} 不存在修订 v{rev}")
+    out = conn.execute("SELECT * FROM show_outputs WHERE revision_id=? AND output_key=?",
+                       (rev_row["id"], str(key))).fetchone()
+    if out is None:
+        raise ApiError(400, f"修订 v{rev} 下没有输出 {key}")
+    ready = 1 if d.get("ready", True) else 0
+    ts = now_iso()
+    existing = conn.execute(
+        "SELECT id, report_count FROM device_readiness WHERE device_id=? AND sheet_id=? "
+        "AND revision=? AND output_key=? AND package_digest=?",
+        (did, sid, rev, str(key), digest)).fetchone()
+    if existing is not None:
+        conn.execute("UPDATE device_readiness SET ready=?, report_count=report_count+1, "
+                     "last_reported_at=? WHERE id=?", (ready, ts, existing["id"]))
+        report_id, count = existing["id"], existing["report_count"] + 1
+    else:
+        report_id = conn.execute(
+            "INSERT INTO device_readiness(device_id,sheet_id,revision,output_key,"
+            "package_digest,ready,report_count,first_reported_at,last_reported_at) "
+            "VALUES(?,?,?,?,?,?,1,?,?)",
+            (did, sid, rev, str(key), digest, ready, ts, ts)).lastrowid
+        count = 1
+    conn.commit()
+    return {"report_id": report_id, "device_id": did, "device_code": dev["code"],
+            "sheet_id": sid, "sheet_no": sheet["sheet_no"], "revision": rev,
+            "output_key": str(key), "package_digest": digest, "ready": bool(ready),
+            "report_count": count, "revision_is_current": rev == sheet["current_revision"],
+            "required_digest_for_output": out["package_digest"],
+            "digest_matches_required": digest == out["package_digest"],
+            "last_reported_at": ts}
+
+
+def _bipartite_match(feasible_lists):
+    """输出(左侧，按顺序) -> 设备(右侧) 的 Kuhn 匹配；返回 {输出下标: 设备id}。"""
+    match_dev = {}
+
+    def augment(oi, seen):
+        for did in feasible_lists[oi]:
+            if did in seen:
+                continue
+            seen.add(did)
+            if did not in match_dev or augment(match_dev[did], seen):
+                match_dev[did] = oi
+                return True
+        return False
+
+    for oi in range(len(feasible_lists)):
+        augment(oi, set())
+    return {oi: did for did, oi in match_dev.items()}
+
+
+def compute_allocation(conn, sheet):
+    """
+    对放映单当前修订做整组匹配诊断（不落库）：
+    每个输出的候选设备逐台给出 就绪/包摘要/占用 原因；再做设备互斥匹配。
+    放行与值班员状态视图共用本函数，保证“看到的卡住原因”与“放行失败原因”一致。
+    """
+    sid, rev = sheet["id"], sheet["current_revision"]
+    rev_row = conn.execute("SELECT id FROM show_revisions WHERE sheet_id=? AND revision=?",
+                           (sid, rev)).fetchone()
+    out_rows = conn.execute(
+        "SELECT * FROM show_outputs WHERE revision_id=? ORDER BY sort_order,id",
+        (rev_row["id"],)).fetchall()
+    outputs, busy_devices, seen_busy = [], [], set()
+    for o in out_rows:
+        o = dict(o)
+        cands = conn.execute(
+            "SELECT device_id FROM show_output_candidates WHERE output_id=? ORDER BY device_id",
+            (o["id"],)).fetchall()
+        cand_diags, feasible_ids = [], []
+        for c in cands:
+            did = c["device_id"]
+            dev = conn.execute("SELECT * FROM playback_devices WHERE id=?", (did,)).fetchone()
+            reasons = []
+            if dev is None:
+                cand_diags.append({"device_id": did, "code": None, "name": None, "kind": None,
+                                    "active": False, "ready": False, "readiness": None,
+                                    "busy": None, "feasible": False,
+                                    "reasons": [{"code": "device_missing",
+                                                 "message": f"候选设备 {did} 已不存在"}]})
+                continue
+            dev = dict(dev)
+            if not dev["active"]:
+                reasons.append({"code": "device_inactive",
+                                "message": f"设备 {dev['code']} 已停用"})
+            exact = conn.execute(
+                "SELECT * FROM device_readiness WHERE device_id=? AND sheet_id=? AND revision=? "
+                "AND output_key=? AND package_digest=? AND ready=1",
+                (did, sid, rev, o["output_key"], o["package_digest"])).fetchone()
+            latest = conn.execute(
+                "SELECT * FROM device_readiness WHERE device_id=? AND sheet_id=? AND revision=? "
+                "AND output_key=? ORDER BY last_reported_at DESC,id DESC LIMIT 1",
+                (did, sid, rev, o["output_key"])).fetchone()
+            readiness = None
+            if exact is not None:
+                readiness = {"package_digest": exact["package_digest"], "ready": True,
+                             "report_count": exact["report_count"],
+                             "first_reported_at": exact["first_reported_at"],
+                             "last_reported_at": exact["last_reported_at"]}
+            elif latest is None:
+                reasons.append({"code": "readiness_missing",
+                                "message": f"设备 {dev['code']} 未按修订 v{rev}、输出 "
+                                           f"{o['output_key']}、包 {o['package_digest']} 报告就绪"})
+            else:
+                lr = dict(latest)
+                readiness = {"package_digest": lr["package_digest"], "ready": bool(lr["ready"]),
+                             "report_count": lr["report_count"],
+                             "first_reported_at": lr["first_reported_at"],
+                             "last_reported_at": lr["last_reported_at"]}
+                if lr["package_digest"] != o["package_digest"]:
+                    reasons.append({"code": "package_digest_mismatch",
+                                    "message": f"设备 {dev['code']} 报告包摘要 {lr['package_digest']}，"
+                                               f"与本输出要求 {o['package_digest']} 不一致",
+                                    "reported_digest": lr["package_digest"],
+                                    "required_digest": o["package_digest"]})
+                elif not lr["ready"]:
+                    reasons.append({"code": "readiness_reported_not_ready",
+                                    "message": f"设备 {dev['code']} 报告输出 {o['output_key']} 未就绪"})
+            holder = _busy_holder(_open_occupation(conn, did))
+            if holder is not None:
+                reasons.append({"code": "device_busy",
+                                "message": f"设备 {dev['code']} 正被 {holder['sheet_no']} 的放映 "
+                                           f"{holder['screening_no']} 许可 {holder['permit_no']} "
+                                           f"（{holder['state']}）占用，确认结束后才释放",
+                                "held_by": holder})
+                if did not in seen_busy:
+                    seen_busy.add(did)
+                    busy_devices.append({"device_id": did, "code": dev["code"],
+                                         "name": dev["name"], **holder})
+            feasible = not reasons
+            if feasible:
+                feasible_ids.append(did)
+            cand_diags.append({"device_id": did, "code": dev["code"], "name": dev["name"],
+                               "kind": dev["kind"], "active": bool(dev["active"]),
+                               "ready": exact is not None, "readiness": readiness,
+                               "busy": holder, "feasible": feasible, "reasons": reasons})
+        blocking = []
+        if not cand_diags:
+            blocking.append({"code": "no_candidate_devices",
+                             "message": f"输出 {o['label']} 未登记候选设备"})
+        elif not feasible_ids:
+            codes = {r["code"] for c in cand_diags for r in c["reasons"]}
+            if all(c["busy"] is not None for c in cand_diags):
+                blocking.append({"code": "all_candidates_busy",
+                                 "message": f"输出 {o['label']} 的全部候选设备都被其他放映占用"})
+            elif codes & {"readiness_missing", "package_digest_mismatch",
+                          "readiness_reported_not_ready"}:
+                blocking.append({"code": "no_ready_candidate",
+                                 "message": f"输出 {o['label']} 没有对本修订与包摘要报告就绪的候选设备"})
+            elif "device_inactive" in codes:
+                blocking.append({"code": "no_active_candidate",
+                                 "message": f"输出 {o['label']} 的候选设备均已停用"})
+            else:
+                blocking.append({"code": "no_feasible_candidate",
+                                 "message": f"输出 {o['label']} 没有当前可用候选设备"})
+        outputs.append({**o, "candidates": cand_diags,
+                        "feasible_device_ids": feasible_ids, "blocking": blocking})
+    match = _bipartite_match([o["feasible_device_ids"] for o in outputs])
+    assignment, conflicts = [], []
+    for oi, o in enumerate(outputs):
+        did = match.get(oi)
+        if did is not None:
+            assignment.append({"output_id": o["id"], "output_key": o["output_key"],
+                               "label": o["label"], "device_id": did})
+        else:
+            conflicts.append({"code": "matching_conflict", "output_key": o["output_key"],
+                              "label": o["label"],
+                              "feasible_device_ids": o["feasible_device_ids"],
+                              "message": f"输出 {o['label']} 有就绪候选，但整组匹配时与其他输出/"
+                                         f"其他单争夺同一台设备，无法一次占住整组"})
+    stuck_outputs = []
+    conflict_keys = {c["output_key"] for c in conflicts}
+    for o in outputs:
+        if o["blocking"] or o["output_key"] in conflict_keys:
+            stuck_outputs.append({
+                "output_id": o["id"], "output_key": o["output_key"], "label": o["label"],
+                "package_digest": o["package_digest"], "blocking": o["blocking"],
+                "candidate_blocking": [
+                    {"device_id": c["device_id"], "code": c["code"], "name": c["name"],
+                     "feasible": c["feasible"], "reasons": c["reasons"]}
+                    for c in o["candidates"] if not c["feasible"]]})
+    feasible = len(assignment) == len(outputs)
+    return {"revision": rev, "feasible": feasible, "assignment": assignment,
+            "outputs": outputs, "stuck_outputs": stuck_outputs, "conflicts": conflicts,
+            "busy_devices": busy_devices}
+
+
+def assignment_view(conn, aid):
+    r = conn.execute(
+        "SELECT a.*, d.code AS device_code, d.name AS device_name, d.kind AS device_kind, "
+        "s.screening_no, s.status AS screening_status, s.abort_requested_at AS screening_abort_at, "
+        "s.revision AS screening_revision, s.deliverable_id AS screening_deliverable_id, "
+        "sh.sheet_no, sh.title AS sheet_title, sh.status AS sheet_status "
+        "FROM screening_assignments a "
+        "JOIN playback_devices d ON d.id=a.device_id "
+        "JOIN screenings s ON s.id=a.screening_id "
+        "JOIN show_sheets sh ON sh.id=s.sheet_id WHERE a.id=?", (aid,)).fetchone()
+    if r is None:
+        raise ApiError(404, f"分配/许可记录 {aid} 不存在")
+    a = dict(r)
+    if a["state"] in ("pending", "granted") and a["screening_status"] == "active":
+        a["instruction"] = "start"
+    elif a["state"] == "abort_pending_confirm":
+        a["instruction"] = "abort"
+    elif a["state"] == "abort_revoked":
+        a["instruction"] = "revoked"
+    else:
+        a["instruction"] = "ended"
+    return a
+
+
+def show_permit_view(conn, permit_no):
+    r = conn.execute("SELECT id FROM screening_assignments WHERE permit_no=?",
+                     (permit_no,)).fetchone()
+    if r is None:
+        raise ApiError(404, f"许可编号不存在: {permit_no}")
+    return assignment_view(conn, r["id"])
+
+
+def screening_view(conn, scid):
+    r = conn.execute("SELECT * FROM screenings WHERE id=?", (scid,)).fetchone()
+    if r is None:
+        raise ApiError(404, f"放映操作 {scid} 不存在")
+    sc = dict(r)
+    sc["assignments"] = [
+        assignment_view(conn, a["id"]) for a in conn.execute(
+            "SELECT id FROM screening_assignments WHERE screening_id=? ORDER BY seq", (scid,))]
+    sc["open_count"] = sum(1 for a in sc["assignments"] if a["state"] in OPEN_ASSIGNMENT_STATES)
+    return sc
+
+
+def sheet_status_view(conn, sid):
+    sheet = dict(_get_sheet(conn, sid))
+    rev_row = conn.execute("SELECT * FROM show_revisions WHERE sheet_id=? AND revision=?",
+                          (sid, sheet["current_revision"])).fetchone()
+    alloc = compute_allocation(conn, sheet)
+    sc = conn.execute("SELECT id FROM screenings WHERE sheet_id=? ORDER BY id DESC LIMIT 1",
+                      (sid,)).fetchone()
+    screening = screening_view(conn, sc["id"]) if sc else None
+    assigned_by_output = {}
+    if screening:
+        for a in screening["assignments"]:
+            assigned_by_output[a["output_id"]] = a
+    for o in alloc["outputs"]:
+        o["assigned"] = assigned_by_output.get(o["id"])
+    deliv = conn.execute("SELECT id,status,system_version,reason FROM deliverables WHERE id=?",
+                        (sheet["deliverable_id"],)).fetchone()
+    return {
+        "sheet": sheet,
+        "revision": dict(rev_row) if rev_row else None,
+        "deliverable": dict(deliv) if deliv else None,
+        "allocation": {"revision": alloc["revision"], "feasible": alloc["feasible"],
+                        "assignment": alloc["assignment"], "stuck_outputs": alloc["stuck_outputs"],
+                        "conflicts": alloc["conflicts"], "busy_devices": alloc["busy_devices"]},
+        "outputs": alloc["outputs"],
+        "blocking_summary": {
+            "ready_to_release": sheet["status"] == "draft" and alloc["feasible"],
+            "stuck_output_count": len(alloc["stuck_outputs"]),
+            "busy_device_count": len(alloc["busy_devices"])},
+        "screening": screening,
+    }
+
+
+def show_list_sheets(conn):
+    out = []
+    for r in conn.execute("SELECT * FROM show_sheets ORDER BY id"):
+        s = dict(r)
+        sc = conn.execute("SELECT screening_no,status,created_at,released_at FROM screenings "
+                          "WHERE sheet_id=? ORDER BY id DESC LIMIT 1", (s["id"],)).fetchone()
+        s["latest_screening"] = dict(sc) if sc else None
+        out.append(s)
+    return out
+
+
+def show_overview(conn):
+    return {
+        "devices": show_list_devices(conn),
+        "sheets": show_list_sheets(conn),
+        "active_screenings": [screening_view(conn, r["id"]) for r in conn.execute(
+            "SELECT id FROM screenings WHERE status IN ('active','aborting') ORDER BY id")],
+    }
+
+
+def show_release(conn, sid):
+    """放行当前修订：完整匹配才一次占住整组；已放行修订重试返回原安排。"""
+    sheet_row = _get_sheet(conn, sid)
+    sheet = dict(sheet_row)
+    existing = conn.execute("SELECT * FROM screenings WHERE sheet_id=? ORDER BY id DESC LIMIT 1",
+                            (sid,)).fetchone()
+    if existing is not None and existing["revision"] == sheet["current_revision"] \
+            and sheet["status"] in ("released", "aborting", "closed"):
+        return {"idempotent": True, "released": True,
+                "message": f"修订 v{sheet['current_revision']} 已放行，重试返回原安排",
+                "sheet": sheet_status_view(conn, sid),
+                "screening": screening_view(conn, existing["id"])}
+    alloc = compute_allocation(conn, sheet)
+    if not alloc["feasible"]:
+        raise ShowControlError(409, {
+            "error": "allocation_failed",
+            "message": "整组分配未完成：没有任何设备被占用（无半组占用），可按 blocking 排查后重试",
+            "sheet_id": sid, "sheet_no": sheet["sheet_no"],
+            "revision": sheet["current_revision"], "released": False,
+            "blocking": {"stuck_outputs": alloc["stuck_outputs"],
+                         "conflicts": alloc["conflicts"],
+                         "busy_devices": alloc["busy_devices"],
+                         "outputs": [{"output_key": o["output_key"], "label": o["label"],
+                                      "blocking": o["blocking"],
+                                      "candidates": o["candidates"]}
+                                     for o in alloc["outputs"]]}})
+    ts = now_iso()
+    n = conn.execute("SELECT COALESCE(MAX(id),0)+1 FROM screenings").fetchone()[0]
+    screening_no = f"SC-{_show_ts_date()}-{n:04d}"
+    rev_id = conn.execute("SELECT id FROM show_revisions WHERE sheet_id=? AND revision=?",
+                          (sid, sheet["current_revision"])).fetchone()["id"]
+    scid = conn.execute(
+        "INSERT INTO screenings(screening_no,sheet_id,revision,revision_id,deliverable_id,"
+        "status,created_at,released_at) VALUES(?,?,?,?,?,'active',?,?)",
+        (screening_no, sid, sheet["current_revision"], rev_id, sheet["deliverable_id"], ts, ts)
+    ).lastrowid
+    out_by_id = {o["id"]: o for o in alloc["outputs"]}
+    for seq, a in enumerate(alloc["assignment"], start=1):
+        o = out_by_id[a["output_id"]]
+        permit_no = f"{screening_no}-P{seq:02d}"
+        conn.execute(
+            "INSERT INTO screening_assignments(screening_id,output_id,output_key,output_label,"
+            "package_digest,device_id,permit_no,seq,state) VALUES(?,?,?,?,?,?,?,?, 'pending')",
+            (scid, a["output_id"], o["output_key"], o["label"], o["package_digest"],
+             a["device_id"], permit_no, seq))
+    conn.execute("UPDATE show_sheets SET status='released', released_at=? WHERE id=?", (ts, sid))
+    conn.commit()
+    return {"idempotent": False, "released": True,
+            "message": f"已按修订 v{sheet['current_revision']} 一次占住整组 {len(alloc['assignment'])} 台设备",
+            "sheet": sheet_status_view(conn, sid),
+            "screening": screening_view(conn, scid)}
+
+
+def _abort_brief_list(conn, scid):
+    return [assignment_view(conn, a["id"]) for a in conn.execute(
+        "SELECT id FROM screening_assignments WHERE screening_id=? ORDER BY seq", (scid,))]
+
+
+def show_abort(conn, sid):
+    sheet = _get_sheet(conn, sid)
+    sc = conn.execute("SELECT * FROM screenings WHERE sheet_id=? ORDER BY id DESC LIMIT 1",
+                     (sid,)).fetchone()
+    if sc is None:
+        raise ShowControlError(409, {"error": "not_released",
+                                    "message": f"放映单 {sheet['sheet_no']} 尚未放行，没有可中止的放映",
+                                    "sheet_id": sid})
+    if sc["status"] == "completed":
+        raise ShowControlError(409, {"error": "screening_already_completed",
+                                     "message": "该放映已正常播完并收尾，无需中止",
+                                     "screening_no": sc["screening_no"]})
+    already = sc["status"] == "aborting"
+    ts = now_iso()
+    if sc["status"] == "active":
+        conn.execute("UPDATE screenings SET status='aborting', abort_requested_at=? WHERE id=?",
+                     (ts, sc["id"]))
+        conn.execute("UPDATE show_sheets SET status='aborting', abort_requested_at=? WHERE id=?",
+                     (ts, sid))
+    released_immediately, awaiting = [], []
+    for a in conn.execute(
+            "SELECT * FROM screening_assignments WHERE screening_id=? ORDER BY seq", (sc["id"],)):
+        a = dict(a)
+        if a["state"] == "pending":
+            # 许可从未发出：立即收回并释放设备
+            conn.execute(
+                "UPDATE screening_assignments SET state='abort_revoked', abort_requested_at=?, "
+                "released_at=? WHERE id=?", (ts, ts, a["id"]))
+            released_immediately.append(assignment_view(conn, a["id"]))
+        elif a["state"] == "granted":
+            # 许可可能已到达设备：转等待确认，设备仍占用
+            conn.execute(
+                "UPDATE screening_assignments SET state='abort_pending_confirm', "
+                "abort_requested_at=? WHERE id=?", (ts, a["id"]))
+            awaiting.append(assignment_view(conn, a["id"]))
+        elif a["state"] == "abort_pending_confirm":
+            awaiting.append(assignment_view(conn, a["id"]))
+        # finished / abort_revoked 已解除，不动
+    remaining = conn.execute(
+        "SELECT COUNT(*) FROM screening_assignments WHERE screening_id=? AND state IN "
+        "('pending','granted','abort_pending_confirm')", (sc["id"],)).fetchone()[0]
+    screening_closed = False
+    if remaining == 0:
+        conn.execute("UPDATE screenings SET status='aborted', closed_at=? WHERE id=?",
+                     (ts, sc["id"]))
+        conn.execute("UPDATE show_sheets SET status='closed', closed_at=? WHERE id=?", (ts, sid))
+        screening_closed = True
+    conn.commit()
+    return {"idempotent": already, "aborted": True,
+            "abort_disposition": {
+                "released_immediately": released_immediately,
+                "awaiting_confirmation": awaiting,
+                "screening_closed": screening_closed,
+                "message": ("未发出的许可已立即收回、对应设备即刻可交给下一场；"
+                            "已发出（可能到达）的许可等待设备确认结束后才释放")},
+            "sheet": sheet_status_view(conn, sid),
+            "screening": screening_view(conn, sc["id"])}
+
+
+def show_device_finish(conn, did, d):
+    dev = conn.execute("SELECT * FROM playback_devices WHERE id=?", (did,)).fetchone()
+    if dev is None:
+        raise ApiError(404, f"播放设备 {did} 不存在")
+    permit_no = d.get("permit_no")
+    if not permit_no:
+        raise ApiError(400, "缺少 permit_no（按许可编号确认结束）")
+    a = conn.execute("SELECT * FROM screening_assignments WHERE permit_no=?",
+                     (permit_no,)).fetchone()
+    if a is None:
+        raise ApiError(404, f"许可编号不存在: {permit_no}")
+    if a["device_id"] != did:
+        raise ShowControlError(403, {"error": "permit_device_mismatch",
+                                     "message": f"许可 {permit_no} 不属于设备 {dev['code']}",
+                                     "permit_no": permit_no, "device_id": did,
+                                     "assigned_device_id": a["device_id"]})
+    sc = conn.execute("SELECT * FROM screenings WHERE id=?", (a["screening_id"],)).fetchone()
+    outcome = d.get("outcome")
+    if outcome is None:
+        outcome = "aborted" if sc["abort_requested_at"] else "completed"
+    if outcome not in ("completed", "aborted"):
+        raise ApiError(400, "outcome 只能是 completed 或 aborted")
+    if a["state"] in TERMINAL_ASSIGNMENT_STATES:
+        # 重复/迟到结束：只回原操作状态，绝不触碰该设备的新分配
+        return {"idempotent": True, "finished": True,
+                "message": f"许可 {permit_no} 已是终态 {a['state']}，重复结束消息忽略",
+                "assignment": assignment_view(conn, a["id"]),
+                "screening": screening_view(conn, sc["id"]),
+                "sheet": sheet_status_view(conn, sc["sheet_id"])}
+    ts = now_iso()
+    conn.execute(
+        "UPDATE screening_assignments SET state='finished', finished_at=?, released_at=?, "
+        "finish_outcome=?, finish_count=finish_count+1 WHERE id=?",
+        (ts, ts, outcome, a["id"]))
+    remaining = conn.execute(
+        "SELECT COUNT(*) FROM screening_assignments WHERE screening_id=? AND state IN "
+        "('pending','granted','abort_pending_confirm')", (sc["id"],)).fetchone()[0]
+    screening_closed = False
+    if remaining == 0:
+        new_status = "aborted" if sc["abort_requested_at"] else "completed"
+        conn.execute("UPDATE screenings SET status=?, closed_at=? WHERE id=?",
+                     (new_status, ts, sc["id"]))
+        conn.execute("UPDATE show_sheets SET status='closed', closed_at=? WHERE id=?",
+                     (ts, sc["sheet_id"]))
+        screening_closed = True
+    conn.commit()
+    return {"idempotent": False, "finished": True,
+            "released_device": {"device_id": did, "code": dev["code"], "name": dev["name"],
+                               "permit_no": permit_no},
+            "screening_closed": screening_closed,
+            "assignment": assignment_view(conn, a["id"]),
+            "screening": screening_view(conn, sc["id"]),
+            "sheet": sheet_status_view(conn, sc["sheet_id"])}
+
+
+def show_device_poll(conn, did):
+    """设备轮询：返回该设备当前唯一指令；重试始终拿到同一份许可（按 permit_no 去重）。"""
+    dev = conn.execute("SELECT * FROM playback_devices WHERE id=?", (did,)).fetchone()
+    if dev is None:
+        raise ApiError(404, f"播放设备 {did} 不存在")
+    ts = now_iso()
+    occ = _open_occupation(conn, did)
+    if occ is None:
+        return {"device_id": did, "device_code": dev["code"], "action": "idle",
+                "permit": None, "server_time": ts}
+    a = conn.execute("SELECT * FROM screening_assignments WHERE id=?",
+                     (occ["assignment_id"],)).fetchone()
+    sc = conn.execute("SELECT status FROM screenings WHERE id=?", (a["screening_id"],)).fetchone()
+    if a["state"] == "abort_pending_confirm" or \
+            (a["state"] == "granted" and sc["status"] == "aborting"):
+        # 中止指令：设备须停映并保证该许可今后不能启动，然后 POST finish
+        return {"device_id": did, "device_code": dev["code"], "action": "abort",
+                "permit": assignment_view(conn, a["id"]), "server_time": ts}
+    if a["state"] == "pending":
+        # 首次随轮询发出：标记 served —— 此后响应丢失也按“可能已到达”处理
+        conn.execute(
+            "UPDATE screening_assignments SET state='granted', served=1, served_at=?, "
+            "poll_count=poll_count+1, last_poll_at=? WHERE id=?", (ts, ts, a["id"]))
+    else:
+        conn.execute("UPDATE screening_assignments SET poll_count=poll_count+1, "
+                     "last_poll_at=? WHERE id=?", (ts, a["id"]))
+    conn.commit()
+    return {"device_id": did, "device_code": dev["code"], "action": "start",
+            "permit": assignment_view(conn, a["id"]), "server_time": ts}
+
+
 # ---------------------------------------------------------------- HTTP 层
 class Handler(BaseHTTPRequestHandler):
     server_version = "TheaterEdit/1.0"
@@ -503,6 +1205,8 @@ class Handler(BaseHTTPRequestHandler):
         path, qs = u.path, parse_qs(u.query)
         conn = connect()
         try:
+            if self.route_show(method, path, conn):
+                return
             if method == "GET" and path == "/":
                 return self.index()
             if method == "GET" and path == "/api/health":
@@ -532,6 +1236,80 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             conn.close()
 
+    # ------------------------------------------------------------ 放映控制路由
+    def _show_normalize(self, path):
+        """把 /api/show/... 规范路径与一组扁平别名归一为内部 rest 路径。"""
+        if path == "/api/show" or path.startswith("/api/show/"):
+            return path[len("/api/show"):] or "/"
+        if path == "/api/sheets" or path.startswith("/api/sheets/"):
+            return "/sheets" + path[len("/api/sheets"):]
+        if path == "/api/playback-devices" or path.startswith("/api/playback-devices/"):
+            return "/devices" + path[len("/api/playback-devices"):]
+        if path == "/api/devices" or path.startswith("/api/devices/"):
+            return "/devices" + path[len("/api/devices"):]
+        if path.startswith("/api/permits/"):
+            return "/permits" + path[len("/api/permits"):]
+        return None
+
+    def route_show(self, method, path, conn):
+        rest = self._show_normalize(path)
+        if rest is None:
+            return False
+        try:
+            self._show_dispatch(method, rest, conn)
+        except ShowControlError as e:
+            self._send(e.code, e.payload)
+        return True
+
+    def _show_dispatch(self, method, rest, conn):
+        m = re.fullmatch(r"/devices/(\d+)/(poll|next-permit|permit-poll)", rest)
+        if method == "GET" and m:
+            # 轮询会把许可标记为“已发出”并提交；与中止/放行共用 WRITE_LOCK 串行化，
+            # 保证“先发出还是先中止”的判定严格且与响应发送顺序一致。
+            with WRITE_LOCK:
+                view = show_device_poll(conn, int(m.group(1)))
+                self._send(200, view)
+            return
+        m = re.fullmatch(r"/devices/(\d+)", rest)
+        if method == "GET" and m:
+            return self._send(200, show_device_view(conn, int(m.group(1))))
+        m = re.fullmatch(r"/devices/(\d+)/(readiness|ready|report-ready)", rest)
+        if method == "POST" and m:
+            return self._send(200, show_report_readiness(conn, int(m.group(1)), self._body()))
+        m = re.fullmatch(r"/devices/(\d+)/(finish|end|confirm-end|ack)", rest)
+        if method == "POST" and m:
+            return self._send(200, show_device_finish(conn, int(m.group(1)), self._body()))
+        m = re.fullmatch(r"/sheets/(\d+)/(status|state|view)", rest)
+        if method == "GET" and m:
+            return self._send(200, sheet_status_view(conn, int(m.group(1))))
+        m = re.fullmatch(r"/sheets/(\d+)/(revisions|revision)", rest)
+        if method == "POST" and m:
+            return self._send(201, show_add_revision(conn, int(m.group(1)), self._body()))
+        m = re.fullmatch(r"/sheets/(\d+)/(release|go|dispatch)", rest)
+        if method == "POST" and m:
+            res = show_release(conn, int(m.group(1)))
+            return self._send(201 if not res.get("idempotent") else 200, res)
+        m = re.fullmatch(r"/sheets/(\d+)/(abort|cancel|stop)", rest)
+        if method == "POST" and m:
+            return self._send(200, show_abort(conn, int(m.group(1))))
+        m = re.fullmatch(r"/sheets/(\d+)", rest)
+        if method == "GET" and m:
+            return self._send(200, sheet_status_view(conn, int(m.group(1))))
+        m = re.fullmatch(r"/permits/([A-Za-z0-9._-]+)", rest)
+        if method == "GET" and m:
+            return self._send(200, show_permit_view(conn, m.group(1)))
+        if method == "GET" and rest in ("/overview", "/status", "/"):
+            return self._send(200, show_overview(conn))
+        if method == "GET" and rest == "/devices":
+            return self._send(200, show_list_devices(conn))
+        if method == "POST" and rest == "/devices":
+            return self._send(201, show_create_device(conn, self._body()))
+        if method == "GET" and rest == "/sheets":
+            return self._send(200, show_list_sheets(conn))
+        if method == "POST" and rest == "/sheets":
+            return self._send(201, show_create_sheet(conn, self._body()))
+        raise ApiError(404, f"无此放映控制路由: {method} {rest}")
+
     def index(self):
         html = ("<html><head><meta charset='utf-8'><title>巡展剪辑后端</title></head>"
                 "<body><h2>社区剧院巡展多机位剪辑 HTTP 后端</h2>"
@@ -542,7 +1320,15 @@ class Handler(BaseHTTPRequestHandler):
                 "POST /api/persons · /api/authorizations · /api/cameras · /api/records · "
                 "/api/proofs · /api/actions · /api/spans · /api/cut-points · "
                 "/api/visibility · /api/obscurations · /api/obscurations/{id}/deactivate · "
-                "/api/signoffs · /api/solve · /api/validate-plan</pre></body></html>")
+                "/api/signoffs · /api/solve · /api/validate-plan\n"
+                "放映控制（/api/show，扁平别名 /api/sheets、/api/playback-devices、/api/permits）：\n"
+                "POST /api/show/devices · GET /api/show/devices · GET /api/show/overview\n"
+                "POST /api/show/sheets · GET /api/show/sheets · GET /api/show/sheets/{id} "
+                "· GET /api/show/sheets/{id}/status\n"
+                "POST /api/show/sheets/{id}/revisions · POST /api/show/sheets/{id}/release "
+                "· POST /api/show/sheets/{id}/abort\n"
+                "POST /api/show/devices/{id}/readiness · GET /api/show/devices/{id}/poll "
+                "· POST /api/show/devices/{id}/finish · GET /api/show/permits/{permit_no</pre></body></html>")
         body = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")

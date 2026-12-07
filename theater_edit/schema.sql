@@ -358,6 +358,7 @@ CREATE TABLE IF NOT EXISTS tickets (
     line_no            INTEGER NOT NULL,       -- 请求内新票行号（并列比较按它升序）
     sheet_id           INTEGER NOT NULL REFERENCES show_sheets(id),
     face_price_cents  INTEGER NOT NULL CHECK (face_price_cents >= 0),  -- 正票价（分）
+    accessibility_required INTEGER NOT NULL DEFAULT 0,  -- 1=该票观众需要无障碍位（只能用 accessible 位）
     status             TEXT NOT NULL DEFAULT 'valid',
                        -- valid       有效且未核销（可入场、可被改退交回）
                        -- checked_in  观众已核销（保留原结算，不可再交回）
@@ -387,3 +388,144 @@ CREATE TABLE IF NOT EXISTS ticket_settlement_lines (
 );
 CREATE INDEX IF NOT EXISTS idx_tsl_ticket ON ticket_settlement_lines(ticket_id);
 CREATE INDEX IF NOT EXISTS idx_tsl_grant ON ticket_settlement_lines(grant_id);
+
+-- ====================================================================
+-- 现场换座 / 座位管理（按放映单启用；只作用于已启用场次）
+--
+-- 不变量：
+--   * 每个位置任何时刻至多一人（seat_ticket_seats 活动行 + 已发出未确认指令端点锁）；
+--   * 需要无障碍位的票只能落在 accessibility='accessible' 的位置；
+--     其余票可使用普通位与无障碍位；
+--   * 常设位 permanent 可作预留/实际/整组目标；临时位 temporary 仅供换座周转缓冲，
+--     不能被出票预留、不能作为整组最终目标；
+--   * 封座 seat_closures 是场务登记的独立事实（append-only），立即拒绝一切
+--     指向该位的新安排；已发出指令的如实确认不受封座回溯影响；
+--   * 移动指令 seat_moves 有全局稳定 move_no；未确认(issued)前起点/终点均被锁定，
+--     确认到达才把 seat_ticket_seats 改到终点；重复确认不重复挪动。
+-- ====================================================================
+
+-- 已启用座位管理的场次（一张放映单至多启用一次）
+CREATE TABLE IF NOT EXISTS seat_sheets (
+    sheet_id    INTEGER PRIMARY KEY REFERENCES show_sheets(id),
+    request_no  TEXT,                       -- 启用请求编号（幂等键）
+    enabled_at  TEXT NOT NULL,
+    note        TEXT
+);
+
+-- 位置登记：有编号的常设座位 + 仅供周转的临时位；普通位 / 无障碍位
+CREATE TABLE IF NOT EXISTS seat_positions (
+    id              INTEGER PRIMARY KEY,
+    sheet_id        INTEGER NOT NULL REFERENCES show_sheets(id),
+    seat_code       TEXT NOT NULL,          -- 场内稳定编号，如 A-01 / T-01（单场内唯一）
+    kind            TEXT NOT NULL CHECK (kind IN ('permanent','temporary')),
+    accessibility   TEXT NOT NULL DEFAULT 'regular'
+                    CHECK (accessibility IN ('regular','accessible')),
+    created_at      TEXT NOT NULL,
+    UNIQUE (sheet_id, seat_code)
+);
+CREATE INDEX IF NOT EXISTS idx_seat_positions_sheet ON seat_positions(sheet_id);
+
+-- 封座事实（独立登记，不可撤销；一个位置至多一条封座事实）
+CREATE TABLE IF NOT EXISTS seat_closures (
+    id               INTEGER PRIMARY KEY,
+    sheet_id         INTEGER NOT NULL REFERENCES show_sheets(id),
+    seat_position_id INTEGER NOT NULL REFERENCES seat_positions(id),
+    request_no       TEXT NOT NULL UNIQUE,  -- 封座请求编号（幂等）
+    reason           TEXT,
+    registered_at    TEXT NOT NULL,
+    UNIQUE (seat_position_id)
+);
+CREATE INDEX IF NOT EXISTS idx_seat_closures_sheet ON seat_closures(sheet_id);
+
+-- 票 ↔ 位置 当前 linkage（每张票至多一行；状态机：
+--   reserved  有效未核销票的预留（交回即置 released）
+--   occupied  已核销观众实际座位（启用登记 / 核销转换 / 移动到达更新）
+--   released  票已交回，预留释放
+-- 活动状态(reserved/occupied)下，一个位置至多一行（部分唯一索引兜底一人一位）。
+CREATE TABLE IF NOT EXISTS seat_ticket_seats (
+    ticket_id            INTEGER PRIMARY KEY REFERENCES tickets(id),
+    sheet_id             INTEGER NOT NULL REFERENCES show_sheets(id),
+    seat_position_id     INTEGER NOT NULL REFERENCES seat_positions(id),
+    status               TEXT NOT NULL CHECK (status IN ('reserved','occupied','released')),
+    accessibility_required INTEGER NOT NULL DEFAULT 0,  -- 该票需求快照
+    created_at           TEXT NOT NULL,
+    updated_at           TEXT NOT NULL
+);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_seat_active_holder
+    ON seat_ticket_seats(seat_position_id) WHERE status IN ('reserved','occupied');
+CREATE INDEX IF NOT EXISTS idx_seat_link_sheet_status ON seat_ticket_seats(sheet_id, status);
+
+-- 座位相关 append-only 事件（启用登记/分配/改派/释放/核销转换/移动确认/封座）
+CREATE TABLE IF NOT EXISTS seat_events (
+    id               INTEGER PRIMARY KEY,
+    sheet_id         INTEGER NOT NULL REFERENCES show_sheets(id),
+    ticket_id        INTEGER REFERENCES tickets(id),
+    seat_position_id INTEGER REFERENCES seat_positions(id),
+    event_type       TEXT NOT NULL,
+                     -- enable_initial / assign / reassign / release /
+                     -- checkin_occupy / move_arrived / move_cancelled / closure
+    move_no          TEXT,
+    request_no       TEXT,
+    detail_json      TEXT,
+    created_at       TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_seat_events_sheet ON seat_events(sheet_id, id);
+CREATE INDEX IF NOT EXISTS idx_seat_events_ticket ON seat_events(ticket_id, id);
+
+-- 整组换座安排（一次值班员派发 = 一个 plan；request_no 为客户端幂等键）
+-- 同一时刻同一场次至多一个仍有未结清指令的 plan（更换安排须等指令结清，
+-- 从实际位置继续；已完成移动永久保留在 seat_moves / seat_events 中）。
+CREATE TABLE IF NOT EXISTS seat_plans (
+    id            INTEGER PRIMARY KEY,
+    plan_no       TEXT NOT NULL UNIQUE,     -- 如 SP-20261207-0001
+    sheet_id      INTEGER NOT NULL REFERENCES show_sheets(id),
+    request_no    TEXT NOT NULL UNIQUE,     -- 派发请求编号（同号同内容回放、同号改内容冲突）
+    request_hash  TEXT NOT NULL,
+    request_json  TEXT NOT NULL,            -- 原始目标请求留档
+    targets_json  TEXT NOT NULL,            -- 规范化目标映射 [{ticket_id,ticket_no,seat_position_id,seat_code}]
+    dispatch_json TEXT NOT NULL,            -- 首次派发的完整结果（指令清单），响应丢失凭 request_no 取回
+    created_at    TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_seat_plans_sheet ON seat_plans(sheet_id, id);
+
+-- 逐人移动指令（稳定编号；一条指令 = 票 + 起点 + 终点 + 顺序）
+-- state:
+--   issued    已发出未确认（起点/终点均锁定，不能分给其他人）
+--   arrived   场务确认已到达（已按实际结果更新 linkage）
+--   cancelled 场务确认没有移动且此后不再执行（不改动位置）
+CREATE TABLE IF NOT EXISTS seat_moves (
+    id               INTEGER PRIMARY KEY,
+    move_no          TEXT NOT NULL UNIQUE,  -- 如 MV-20261207-0001-03
+    plan_id          INTEGER NOT NULL REFERENCES seat_plans(id),
+    sheet_id         INTEGER NOT NULL REFERENCES show_sheets(id),
+    seq              INTEGER NOT NULL,      -- 建议执行顺序（拓扑可行序）
+    ticket_id        INTEGER NOT NULL REFERENCES tickets(id),
+    ticket_no        TEXT NOT NULL,
+    source_position_id INTEGER NOT NULL REFERENCES seat_positions(id),
+    dest_position_id   INTEGER NOT NULL REFERENCES seat_positions(id),
+    source_code      TEXT NOT NULL,
+    dest_code        TEXT NOT NULL,
+    state            TEXT NOT NULL DEFAULT 'issued'
+                     CHECK (state IN ('issued','arrived','cancelled')),
+    issued_at        TEXT NOT NULL,
+    confirmed_at     TEXT,
+    confirm_request_no TEXT,                -- 确认请求编号（幂等）
+    confirm_outcome  TEXT,                  -- arrived / cancelled
+    confirm_note     TEXT,
+    UNIQUE (plan_id, seq)
+);
+CREATE INDEX IF NOT EXISTS idx_seat_moves_sheet_state ON seat_moves(sheet_id, state);
+CREATE INDEX IF NOT EXISTS idx_seat_moves_ticket ON seat_moves(ticket_id, id);
+
+-- 座位子系统通用请求幂等台账（启用/封座/分配/派发/确认等请求编号）。
+-- 仅成功请求落账；失败请求不留痕，可用同号修正后重试（与 ticket_ops 同口径）。
+CREATE TABLE IF NOT EXISTS seat_requests (
+    id            INTEGER PRIMARY KEY,
+    request_no    TEXT NOT NULL UNIQUE,
+    sheet_id      INTEGER REFERENCES show_sheets(id),
+    kind          TEXT NOT NULL,            -- enable / positions / closure / assign / plan / confirm
+    request_hash  TEXT NOT NULL,
+    request_json  TEXT NOT NULL,
+    result_json   TEXT NOT NULL,            -- 首次成功结果（重送原样返回）
+    created_at    TEXT NOT NULL
+);

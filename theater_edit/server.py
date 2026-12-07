@@ -11,11 +11,18 @@ import json
 import os
 import re
 import sqlite3
+import sys
 import threading
 from collections import deque
 from datetime import datetime, timezone, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
+
+# 兼容 `python3 -I /abs/path/server.py`：隔离模式（隐含 -P）不会把脚本目录
+# 放进 sys.path，而 seating.py 是同目录领域模块。
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import seating
 
 DB_PATH = os.environ.get("THEATER_DB", "/workspace/theater_edit/theater.db")
 SCHEMA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "schema.sql")
@@ -40,6 +47,11 @@ def init_db():
     with connect() as conn:
         with open(SCHEMA_PATH, "r", encoding="utf-8") as f:
             conn.executescript(f.read())
+        # 轻量迁移：旧库的 tickets 表可能没有无障碍需求列（新库已在 schema.sql 中包含）
+        cols = {r["name"] for r in conn.execute("PRAGMA table_info(tickets)")}
+        if "accessibility_required" not in cols:
+            conn.execute("ALTER TABLE tickets ADD COLUMN accessibility_required "
+                         "INTEGER NOT NULL DEFAULT 0")
         cur = conn.execute("SELECT value FROM meta WHERE key='version'")
         if cur.fetchone() is None:
             conn.execute("INSERT INTO meta(key, value) VALUES('version', '0')")
@@ -1801,9 +1813,10 @@ def ticket_operate(conn, d, now=None):
                             f"new_tickets[{i}].face_price_cents")
         if price < 0:
             ticket_error(400, "bad_price", f"新票行 {line} 正票价不能为负", line_no=line)
+        access = 1 if t.get("accessibility_required") else 0
         norm_new.append({"line_no": line, "sheet_id": sheet["id"],
                          "sheet_no": sheet["sheet_no"], "sheet_title": sheet["title"],
-                         "price_cents": price})
+                         "price_cents": price, "accessibility_required": access})
 
     old_tickets = _load_returned_tickets(conn, group_id, d)
     if not norm_new and not old_tickets:
@@ -1899,9 +1912,10 @@ def ticket_operate(conn, d, now=None):
             ticket_no = f"LP-{ticket_date(accepted_dt)}-{op_id:04d}-L{t['line_no']:02d}"
             tid = conn.execute(
                 "INSERT INTO tickets(ticket_no,group_id,line_no,sheet_id,face_price_cents,"
-                "status,issued_op_id,created_at) VALUES(?,?,?,?,?,'valid',?,?)",
+                "accessibility_required,status,issued_op_id,created_at) "
+                "VALUES(?,?,?,?,?,?,'valid',?,?)",
                 (ticket_no, group_id, t["line_no"], t["sheet_id"], t["price_cents"],
-                 op_id, ts)).lastrowid
+                 t.get("accessibility_required", 0), op_id, ts)).lastrowid
             grant_lines = []
             for g in plan["grant_order_rows"]:
                 amt = int(alloc.get((g["grant_id"], ti), 0))
@@ -1943,6 +1957,8 @@ def ticket_operate(conn, d, now=None):
             if cur.rowcount != 1:
                 # 并发/状态变化兜底：整次回滚
                 raise sqlite3.IntegrityError(f"票 {t['ticket_no']} 状态已变化，交回失败")
+            # 座位管理：交回即释放该票的预留（与票务办理同一事务；未启用场次为空操作）
+            seating.release_ticket_seat_on_return(conn, t["id"], ts, request_no=biz_no)
             lines = ticket_settlement_lines_view(conn, t["id"])
             returned_voucher_tickets.append({
                 "ticket_no": t["ticket_no"], "ticket_id": t["id"],
@@ -2066,6 +2082,9 @@ def ticket_checkin(conn, ticket_no, d):
                 "message": f"票 {t['ticket_no']} 已核销，重复登记返回原核销状态",
                 "ticket": ticket_view(conn, ticket_id=t["id"])}
     ts = ticket_ts()
+    # 座位管理门禁：已启用场次必须有属于该票、需求匹配且开放的预留，成功才转实际占用。
+    # 未启用场次返回 None，原核销流程与行为完全不变。
+    seat_info = seating.seat_apply_checkin(conn, t, ts)
     conn.execute(
         "UPDATE tickets SET status='checked_in', checked_in_at=?, checkin_sheet_id=? "
         "WHERE id=?", (ts, t["sheet_id"], t["id"]))
@@ -2073,6 +2092,7 @@ def ticket_checkin(conn, ticket_no, d):
     return {"idempotent": False, "checked_in": True,
             "message": f"票 {t['ticket_no']} 已按场次 "
                        f"{conn.execute('SELECT sheet_no FROM show_sheets WHERE id=?', (t['sheet_id'],)).fetchone()['sheet_no']} 核销",
+            "seat": seat_info,
             "ticket": ticket_view(conn, ticket_id=t["id"])}
 
 
@@ -2138,6 +2158,8 @@ class Handler(BaseHTTPRequestHandler):
         path, qs = u.path, parse_qs(u.query)
         conn = connect()
         try:
+            if self.route_seat(method, path, conn):
+                return
             if self.route_ticket(method, path, conn):
                 return
             if self.route_show(method, path, conn):
@@ -2181,6 +2203,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             self._ticket_dispatch(method, path, conn)
         except TicketError as e:
+            self._send(e.code, e.payload)
+        except seating.SeatError as e:
+            # 核销入口内嵌的座位门禁（已启用场次缺预留/座位封闭/需求不符等）
             self._send(e.code, e.payload)
         return True
 
@@ -2230,6 +2255,111 @@ class Handler(BaseHTTPRequestHandler):
         if method == "GET" and m:
             return self._send(200, ticket_view(conn, ticket_no=m.group(1)))
         raise ApiError(404, f"无此团体票务路由: {method} {path}")
+
+    # ------------------------------------------------------------ 现场换座路由
+    def route_seat(self, method, path, conn):
+        # 兼容 /api/seating 前缀别名（规范前缀为 /api/seats）
+        if path == "/api/seating" or path.startswith("/api/seating/"):
+            path = "/api/seats" + path[len("/api/seating"):]
+        if path != "/api/seats" and not path.startswith("/api/seats/"):
+            return False
+        try:
+            self._seat_dispatch(method, path, conn)
+        except seating.SeatError as e:
+            self._send(e.code, e.payload)
+        return True
+
+    def _seat_dispatch(self, method, path, conn):
+        qs = parse_qs(urlparse(self.path).query)
+
+        def q(name):
+            return qs[name][0] if name in qs else None
+
+        # ---- 查询：查座 / 进展 / 计划 / 指令 / 请求回执 / 票座
+        if method == "GET":
+            m = re.fullmatch(r"/api/seats/sheets/(\d+)/progress", path)
+            if m:
+                return self._send(200, seating.seat_progress_view(conn, int(m.group(1))))
+            m = re.fullmatch(r"/api/seats/sheets/(\d+)/plans", path)
+            if m:
+                return self._send(200, seating.seat_list_plans(conn, int(m.group(1))))
+            m = re.fullmatch(r"/api/seats/sheets/(\d+)/seats", path)
+            if m:
+                view = seating.seat_sheet_view(conn, int(m.group(1)))
+                positions = view["positions"]
+                kind, acc, closed, avail = q("kind"), q("accessibility"), q("closed"), q("available")
+                if kind:
+                    positions = [p for p in positions if p["kind"] == kind]
+                if acc:
+                    positions = [p for p in positions if p["accessibility"] == acc]
+                if closed is not None:
+                    want = closed in ("1", "true", "yes")
+                    positions = [p for p in positions if p["closed"] == want]
+                if avail is not None:
+                    want = avail in ("1", "true", "yes")
+                    positions = [p for p in positions if p["available_for_new_arrangement"] == want]
+                return self._send(200, {"sheet_id": view["sheet_id"], "positions": positions,
+                                         "summary": view["summary"]})
+            m = re.fullmatch(r"/api/seats/sheets/(\d+)", path)
+            if m:
+                return self._send(200, seating.seat_sheet_view(conn, int(m.group(1))))
+            m = re.fullmatch(r"/api/seats/plans/([A-Za-z0-9._\-]+)", path)
+            if m:
+                return self._send(200, seating.seat_plan_view_by_no(conn, m.group(1)))
+            m = re.fullmatch(r"/api/seats/moves/([A-Za-z0-9._\-]+)", path)
+            if m:
+                return self._send(200, seating.seat_move_view_by_no(conn, m.group(1)))
+            m = re.fullmatch(r"/api/seats/requests/([A-Za-z0-9._\-]+)", path)
+            if m:
+                return self._send(200, seating.get_request_result(conn, m.group(1)))
+            m = re.fullmatch(r"/api/seats/tickets/([A-Za-z0-9._\-]+)", path)
+            if m:
+                return self._send(200, seating.ticket_seat_view(conn, ticket_no=m.group(1)))
+            if path in ("/api/seats", "/api/seats/"):
+                return self._send(200, {"service": "community-theater-live-seating",
+                                        "endpoints": [
+                                            "POST /api/seats/sheets/{sid}/enable",
+                                            "POST /api/seats/sheets/{sid}/positions",
+                                            "POST /api/seats/sheets/{sid}/closures",
+                                            "POST /api/seats/sheets/{sid}/reservations",
+                                            "POST /api/seats/sheets/{sid}/plans",
+                                            "POST /api/seats/moves/{move_no}/confirm",
+                                            "GET  /api/seats/sheets/{sid}",
+                                            "GET  /api/seats/sheets/{sid}/seats",
+                                            "GET  /api/seats/sheets/{sid}/progress",
+                                            "GET  /api/seats/sheets/{sid}/plans",
+                                            "GET  /api/seats/plans/{plan_no}",
+                                            "GET  /api/seats/moves/{move_no}",
+                                            "GET  /api/seats/requests/{request_no}",
+                                            "GET  /api/seats/tickets/{ticket_no}"]})
+            raise ApiError(404, f"无此座位路由: GET {path}")
+
+        # ---- 写入（随 do_POST 的 WRITE_LOCK 串行化 + 单 SQLite 事务）
+        m = re.fullmatch(r"/api/seats/sheets/(\d+)/enable", path)
+        if method == "POST" and m:
+            res = seating.seat_enable(conn, int(m.group(1)), self._body())
+            return self._send(200 if res.get("idempotent") else 201, res)
+        m = re.fullmatch(r"/api/seats/sheets/(\d+)/positions", path)
+        if method == "POST" and m:
+            res = seating.seat_add_positions(conn, int(m.group(1)), self._body())
+            return self._send(200 if res.get("idempotent") else 201, res)
+        m = re.fullmatch(r"/api/seats/sheets/(\d+)/closures", path)
+        if method == "POST" and m:
+            res = seating.seat_close(conn, int(m.group(1)), self._body())
+            return self._send(200 if res.get("idempotent") else 201, res)
+        m = re.fullmatch(r"/api/seats/sheets/(\d+)/reservations", path)
+        if method == "POST" and m:
+            res = seating.seat_assign(conn, int(m.group(1)), self._body())
+            return self._send(200 if res.get("idempotent") else 201, res)
+        m = re.fullmatch(r"/api/seats/sheets/(\d+)/plans", path)
+        if method == "POST" and m:
+            res = seating.submit_plan(conn, int(m.group(1)), self._body())
+            return self._send(200 if res.get("idempotent") else 201, res)
+        m = re.fullmatch(r"/api/seats/moves/([A-Za-z0-9._\-]+)/confirm", path)
+        if method == "POST" and m:
+            res = seating.confirm_move(conn, m.group(1), self._body())
+            return self._send(200, res)
+        raise ApiError(404, f"无此座位路由: {method} {path}")
 
     # ------------------------------------------------------------ 放映控制路由
     def _show_normalize(self, path):
@@ -2333,7 +2463,20 @@ class Handler(BaseHTTPRequestHandler):
                 "max_self_charge_cents）\n"
                 "GET /api/tickets[?group_id=&status=&sheet_id=] · GET /api/tickets/{ticket_no} "
                 "· POST /api/tickets/{ticket_no}/checkin\n"
-                "GET /api/ticket-ops/{biz_no}（最初结算凭据）</pre></body></html>")
+                "GET /api/ticket-ops/{biz_no}（最初结算凭据）\n"
+                "现场换座（/api/seats；按放映单启用，详见 README「现场换座」节）：\n"
+                "POST /api/seats/sheets/{sid}/enable（positions + initial_occupancies 一次登记）"
+                "· POST .../positions · POST .../closures（封座独立事实）\n"
+                "POST .../reservations（有效票分配/改派常设位）· POST .../plans（整组目标派发，"
+                "返回稳定 move_no 指令序列）· POST /api/seats/moves/{move_no}/confirm"
+                "（outcome=arrived|cancelled，request_no 幂等）\n"
+                "GET /api/seats/sheets/{sid}（查座：持有/封座/指令锁）· "
+                "GET .../seats?kind=&accessibility=&closed=&available= · GET .../progress（进展/障碍/完成判定）\n"
+                "GET .../plans · GET /api/seats/plans/{plan_no} · GET /api/seats/moves/{move_no} "
+                "· GET /api/seats/requests/{request_no}（取回同一次派发/确认）· "
+                "GET /api/seats/tickets/{ticket_no}\n"
+                "现场换座端到端示例：python3 -I demo_seats.py（113 项真实 HTTP 断言，含重启/并发）"
+                "</pre></body></html>")
         body = html.encode("utf-8")
         self.send_response(200)
         self.send_header("Content-Type", "text/html; charset=utf-8")

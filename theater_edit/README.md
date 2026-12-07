@@ -19,12 +19,18 @@ python3 -I demo_show.py
 # 团体联票 + 资助结算（出票/改退/核销/到期迁移/失败重送/并发/重启）真实 HTTP 演示（67 项断言）
 python3 -I demo_tickets.py
 
+# 现场封座换座（启用登记/核销门禁/封座/整组链环规划/临时位缓冲/并发确认/中途封座/取消换组/重启续存）
+# 真实 HTTP 演示（113 项断言，自动起服务 8747、独立库、含线程竞争与杀进程重启）
+python3 -I demo_seats.py
+
 # 领域规则单元测试（临时 SQLite，不起 HTTP）
 python3 -I test_rules.py
 # 放映控制状态机单元测试（分配/幂等/中止/迟到消息/新连接续存）
 python3 -I test_show.py
 # 团体联票/资助分摊单元测试（含与暴力枚举对拍的分配器，19 项）
 python3 -I test_tickets.py
+# 现场换座状态机/规划器单元测试（24 项，含 60 个随机布局序列可执行性对拍）
+python3 -I test_seats.py
 ```
 
 ## 帧轴模型
@@ -385,6 +391,267 @@ curl -s localhost:8731/api/tickets/LP-20261207-0004-L01
 核心规则另有 19 项单元测试 `test_tickets.py`（临时 SQLite、可注入受理时刻做
 到期边界测试、分配器与独立暴力枚举对拍、原子性/幂等/重启新连接）。
 
+## 现场换座 · 座位管理与整组移动（社区剧院封座应急）
+
+在剪辑约束、放映控制、团体联票之上新增的**现场座位管理 + 整组换座**子系统：
+观众已进场后场务临时封掉若干座椅，值班员给出新的整组目标座次，服务把安排解成
+**带稳定编号、可按序执行的逐人移动指令**，场务逐人确认到达/不执行；票务的正常
+入场（核销）与改退结算不受影响。纯标准库 + SQLite，领域逻辑在 `seating.py`，
+HTTP 路由在 `server.py` 的 `/api/seats`。
+
+### 领域模型与不变量
+
+- **按放映单启用**：`seat_sheets` 一行 = 一张 `show_sheets`（场次）启用座位管理，
+  一场一次启用（启用时一次性登记全部座位与已核销观众实际座位；之后可用
+  `positions` 接口追加登记）。**座位接口只对已启用场次生效**；未启用场次的核销、
+  票务、资助、放映控制行为与之前完全一致。
+- **位置 `seat_positions`**：单场内 `seat_code` 唯一（如 `A-01`、`T-01`），
+  `kind='permanent'` 常设位 / `'temporary'` 临时周转位；
+  `accessibility='regular'|'accessible'` 普通位/无障碍位。
+  - 常设位可作预留、实际占用与整组目标；**临时位仅供换座周转缓冲**：不能被
+    出票预留、不能经核销入场、不能作为整组最终目标。
+  - 每处任何时刻至多一人：`seat_ticket_seats` 上对活动状态
+    （`reserved/occupied`）有**部分唯一索引** `uq_seat_active_holder` 兜底。
+- **票的无障碍需求**：`tickets.accessibility_required`（出票行
+  `accessibility_required:true`，旧库启动时自动 `ALTER TABLE` 补列）。
+  需求票只能使用 `accessible` 位；普通票两类位皆可（启用登记、分配、核销门禁、
+  整组目标、临时缓冲全部按此校验）。
+- **票 ↔ 位置 linkage `seat_ticket_seats`（每票一行）**：
+  - `reserved`：有效未核销票的预留（分配/改派写入；**票在 `/api/tickets/operate`
+    交回的同一事务内置 `released` 并写 `release` 事件，预留立即释放**）；
+  - `occupied`：已核销观众的实际座位（启用登记直接落；启用后经原核销入口
+    `POST /api/tickets/{no}/checkin` 且存在合规开放预留时，同事务转占用；
+    移动确认到达时改到终点）；
+  - `released`：票已交回。append-only 的 `seat_events` 记录
+    `enable_initial/assign/reassign/release/checkin_occupy/position_registered/
+    closure/move_issued/move_arrived/move_cancelled` 全履历。
+- **封座 `seat_closures` 是场务登记的独立 append-only 事实**（一个位置至多一条，
+  带 `request_no` 幂等）：登记后该位立即 `closed`，**拒绝一切指向它的新分配、
+  新核销（预留座被封则核销报 `reserved_seat_closed`，可改派）、新计划目标**；
+  不驱赶已在场观众、不依赖是否已有可行方案。**已发出指令的确认不受封座回溯**：
+  起点已封仍可迁出；终点在派发后被封、现场确已移动的，到达确认照样如实落账，
+  响应带 `source_closed/destination_closed`，该观众随后作为“落在封闭位的观众”
+  进入下一组安排。
+- **整组计划 `seat_plans` + 指令 `seat_moves`**：
+  - 一次 `POST .../plans` 提交 `request_no`（派发幂等键）与
+    `targets:[{ticket_no|ticket_id, seat_code|seat_id}]`；参与者必须是本场
+    **已核销**观众；目标必须是**互不重复、需求匹配、当前开放的常设位**，
+    可以正好是同组另一名参与者尚未腾出的现位（链/环）；
+    **必须覆盖所有当前仍在封闭位或临时位上的已入场观众**，否则
+    `409 plan_rejected` + `uncovered_displaced_audience.missing`。
+  - 目标被**未参与**的活动占用/预留持有 → 障碍 `target_seat_held_by_other`
+    （未参与的预留与占用一律保留，绝不移动/释放）；目标被“目标就是现位、
+    不会移动”的同组观众占住 → `target_held_by_stationary_participant`。
+  - **同一场次同一时刻至多一个仍有 `issued` 指令的计划**：旧安排指令全部结清
+    （arrived/cancelled）后才能提交新计划，新计划从**实际位置**继续；
+    已完成移动永久保留在 `seat_moves/seat_events`，更换安排不会抹掉。
+
+### 整组规划器（确定性构造，保证“现场条件不变就能走完”）
+
+提交时服务在同一事务内做全量校验与规划，**任一障碍都在写库前返回 409
+（无半组派发、无台账落账，失败请求号可修正后重试）**。规划把“人→目标”的
+依赖建成依赖图（每人目标若正被同组另一人占用，就必须等那人先腾空；目标互异、
+现位互异 ⇒ 组件只可能是**链**或**环**）：
+
+- **链**：从“目标初始为空”的尾端开始，按 尾→头 顺序发射直移指令，无需临时位。
+  例：P2@A2→空 A3，P1@A1→A2 ⇒ 先 P2 后 P1。
+- **环（互换/多角换座）**：选一名成员先借一个**当前空闲、需求匹配的临时位**
+  打断环（普通需求可用任意临时位；无障碍需求只能用无障碍临时位；链上观众
+  先执行还能腾出其占用的临时位进入缓冲池），再沿环倒序把每人移入各自最终目标，
+  最后打断者从临时位移入自己的目标。两人互换 + 一个合适临时位即
+  `A→T、B→A、A(T)→B` 三条指令（正是题目示例）。
+- 找不到合适临时缓冲 → `409 plan_not_feasible / no_suitable_temp_buffer`，
+  带回 `cycle_ticket_nos` 与 `available_temporary_positions`。
+- 60 个随机链/环小实例由 `test_seats.py` 对拍：产出序列按确认守卫模拟必须
+  逐条可执行且终态全部达标。
+
+指令在派发时即全部持久化，编号全局稳定：
+`move_no = MV-YYYYMMDD-<plan_id:04d>-<seq:02d>`（如 `MV-20261207-0001-04`），
+每条标明 `ticket_no`、`source`、`destination` 与建议执行序 `seq`。
+
+### 锁定、确认与完成判定
+
+- 指令状态 `issued → arrived | cancelled`。**只要指令未结清，其起点与终点都在
+  `endpoint_locks` 中**：查座视图逐位给出 `move_locks[{move_no,role,...}]`；
+  分配接口遇到锁定端点报 `seat_locked_by_move`；核销只可能使用该票自己的预留
+  （预留不可能落在锁定端点）。不同指令端点互不相交时可同时处于 issued，
+  场务可并行确认（演示用 Barrier 三线程并发确认三条链指令）。
+- `POST /api/seats/moves/{move_no}/confirm`：
+  - `outcome="arrived"`：校验该票当前 linkage 仍在**起点**
+    （否则 `409 move_source_not_current`——说明后续跳已执行，旧指令不能再确认）、
+    终点当前无其他活动持有者（否则 `409 move_destination_occupied`——前置未完成）；
+    通过后才把 linkage 改到终点并写事件。即使终点已封也允许如实确认
+    （响应 `destination_closed` 提示继续处置）。
+  - `outcome="cancelled"`：登记“没有移动且该指令此后也不会执行”，**不改位置**，
+    该指令自身端点锁随之释放。
+  - 确认携带客户端 `request_no`：同号同内容重送返回**同一次确认结果**；
+    对已是终态的指令用**新号**重复确认也只回当前状态（`applied:false`），
+    **绝不会把已执行后续指令的观众挪回去**（`test_seats` 与 demo ⑫ 均有断言）。
+- **完成判定 `progress.completion_eligible`**：该计划所有指令结清 + 每个参与者
+  `current_seat == 目标` 且目标位**至今仍开放** + 全场没有任何已核销观众落在
+  封闭位/临时位（`displaced_audience`）。任一不满足，`blockers[]` 逐条给出
+  `move_pending_confirmation / move_cancelled / participant_not_at_target /
+  target_now_closed / spectator_on_closed_seat / spectator_on_temporary_seat`
+  及票号、座位、下一步可执行指令 `next_executable_moves`。
+
+### 幂等台账与重启续存
+
+- 所有座位写请求可用 `request_no`（≤128 字符）；成功请求落 `seat_requests`
+  （规范化 SHA-256 + 原始请求 + 首次结果）。**同号同内容**返回同一次结果
+  （HTTP 200 `idempotent:true`；首次创建为 201）；**同号改内容** `409
+  seat_request_content_conflict` 并带回 `original_result`。失败请求不留痕，
+  可用同号修正重试。
+- `GET /api/seats/requests/{request_no}` 随时取回**同一次派发或确认**的原始结果
+  （含派发时固化的完整 progress 快照）；全部状态在 SQLite，杀进程重启后
+  plan/move/closure/linkage/台账原样沿用，重启后可继续确认与提交新计划
+  （`demo_seats.py` ⑬ 真实杀进程重启并复验）。
+- 并发：所有 POST 经进程级 `WRITE_LOCK` 串行化 + 单 SQLite 事务；线程 Barrier
+  竞争同一指令确认恰一次 `applied`、另一次终态幂等（demo ⑪）。
+
+### HTTP 接口（前缀 `/api/seats`）
+
+| 方法 | 路径 | 说明 |
+| --- | --- | --- |
+| POST | `/api/seats/sheets/{sid}/enable` | 启用座位管理：`{request_no?, positions:[{seat_code,kind,accessibility}], initial_occupancies:[{ticket_no\|ticket_id, seat_code\|seat_id}]}`；必须覆盖全部已核销票；首成 201，重放 200 |
+| POST | `/api/seats/sheets/{sid}/positions` | 启用后追加登记位置 `{request_no?, positions:[...]}` |
+| POST | `/api/seats/sheets/{sid}/closures` | 封座独立事实 `{request_no(必填), seat_code\|seat_id, reason?}`；同号幂等；重复封同座回显 `already_closed` |
+| POST | `/api/seats/sheets/{sid}/reservations` | 有效票分配/改派常设位 `{request_no?, ticket_no\|ticket_id, seat_code\|seat_id}`；校验场次/票态/类型/需求/封闭/持有/指令锁；同票同座幂等 |
+| POST | `/api/seats/sheets/{sid}/plans` | 提交整组目标 `{request_no(必填), targets:[{ticket_no\|ticket_id, seat_code\|seat_id}]}`；成功 201 返回 `plan_no` 与有序 `moves[{move_no,seq,ticket_no,source,destination,state}]`+`progress`；失败 409 `plan_rejected/plan_not_feasible` 带 `obstacles` |
+| POST | `/api/seats/moves/{move_no}/confirm` | 场务确认 `{request_no(必填), outcome:"arrived"\|"cancelled", note?}`；返回 `applied/move/plan`；重复/迟到确认幂等不重复挪动 |
+| GET | `/api/seats/sheets/{sid}` | **值班员查座总览**：每位置 `kind/accessibility/closed/closure/holder(ticket_no,link_status)/move_locks/unavailable_reasons/available_for_new_arrangement` + `closures` + `summary` + 最新计划 `latest_plan` |
+| GET | `/api/seats/sheets/{sid}/seats` | 座位清单，过滤 `?kind=permanent\|temporary&accessibility=regular\|accessible&closed=true\|false&available=true\|false` |
+| GET | `/api/seats/sheets/{sid}/progress` | **换座进展**：最新计划的指令实时状态、每人当前位/是否到目标、`next_executable_moves`、`displaced_audience`、`blockers`、`completion_eligible` |
+| GET | `/api/seats/sheets/{sid}/plans` | 本场全部计划清单（编号/请求号/状态/计数/障碍数） |
+| GET | `/api/seats/plans/{plan_no}` | 单个计划完整进展视图 |
+| GET | `/api/seats/moves/{move_no}` | 单条指令视图（含 `source_is_current/destination_free_now/executable_now/source_closed/destination_closed`） |
+| GET | `/api/seats/requests/{request_no}` | 凭请求编号取回同一次派发/确认/登记结果 |
+| GET | `/api/seats/tickets/{ticket_no}` | 票的座位 linkage、需求、完整座位事件履历 |
+
+与既有入口的衔接（不新增平行票务）：
+
+- `POST /api/tickets/{ticket_no}/checkin`（原核销入口）：场次已启用座位管理时，
+  必须存在属于该票、`status='reserved'`、需求匹配且未封的预留，否则
+  `409 seat_reservation_required / reserved_seat_closed / accessibility_mismatch`；
+  成功响应新增 `seat:{seat_code,...}` 并把预留转实际占用。未启用场次响应
+  `seat:null`，行为不变。重复核销仍幂等。
+- `POST /api/tickets/operate`（出票/改退/退款）：交回 `valid` 票时在同一事务
+  释放其预留（`seat_ticket_seats→released` + 事件）；新票行支持
+  `accessibility_required`。票号规则、`ticket_ops` 凭据、资助分摊与结算桶
+  完全不变（demo ⑮ 与 `test_tickets.py` 回归）。
+
+常见错误码：`seat_management_disabled(409)`、`sheet_not_found(404)`、
+`seat_not_found(404)`、`ticket_not_found(404)`、`ticket_sheet_mismatch(409)`、
+`seat_management_already_enabled(409)`、`duplicate_seat_code(400)`、
+`seat_code_conflict(409)`、`bad_seat_kind/bad_accessibility(400)`、
+`initial_occupancy_incomplete(409,missing[])`、
+`initial_occupancy_not_checked_in(409)`、`initial_seat_double_booked(409)`、
+`accessibility_mismatch(409)`、`seat_request_content_conflict(409)`、
+`seat_request_not_found(404)`、`seat_assignment_blocked(409,obstacles[])`、
+`seat_closed / seat_occupied / seat_reserved / seat_locked_by_move /
+temporary_seat_not_reservable`（障碍项 code）、
+`seat_reservation_required / reserved_seat_closed / seat_double_booked`（核销门禁）、
+`plan_rejected(409,obstacles[])`、`plan_not_feasible(409)`、
+`duplicate_plan_participant(400)`、`duplicate_target_seat(409)`、
+`participant_not_checked_in(409)`、`uncovered_displaced_audience`、
+`active_plan_unsettled`、`target_seat_closed/target_must_be_permanent/
+target_seat_held_by_other/target_held_by_stationary_participant/
+no_suitable_temp_buffer/sequence_destination_busy`、
+`move_not_found(404)`、`bad_confirm_outcome(400)`、
+`move_source_not_current(409)`、`move_destination_occupied(409)`。
+
+### HTTP 用法示例（服务默认 127.0.0.1:8731；demo 用 8747）
+
+```bash
+# 0) 建场次沿用现有放映单（略：先造 valid 交片 -> POST /api/show/sheets），
+#    假设场次 id=12，已核销老观众票号 LP-...-L01..L07
+
+# 1) 启用座位管理：登记座位 + 一次性登记 7 名已核销观众实际座位
+curl -s -X POST localhost:8731/api/seats/sheets/12/enable \
+  -H 'Content-Type: application/json' -d '{
+  "request_no":"SEAT-ENABLE-01",
+  "positions":[
+    {"seat_code":"A-01","kind":"permanent","accessibility":"regular"},
+    {"seat_code":"A-03","kind":"permanent","accessibility":"accessible"},
+    {"seat_code":"T-01","kind":"temporary","accessibility":"regular"}],
+  "initial_occupancies":[
+    {"ticket_no":"LP-20261207-0001-L01","seat_code":"A-01"},
+    {"ticket_no":"LP-20261207-0001-L03","seat_code":"A-03"},
+    {"ticket_no":"LP-20261207-0001-L05","seat_code":"T-01"}]}'
+
+# 2) 未核销的无障碍票先分配 A-03，再走原核销入口入场
+curl -s -X POST localhost:8731/api/seats/sheets/12/reservations \
+  -H 'Content-Type: application/json' \
+  -d '{"request_no":"RES-1","ticket_no":"LP-...-L08","seat_code":"A-03"}'
+curl -s -X POST localhost:8731/api/tickets/LP-...-L08/checkin \
+  -H 'Content-Type: application/json' -d '{"sheet_id":12}'
+
+# 3) 场务封座（独立事实；立即停止向 A-04 安排新入场/移动）
+curl -s -X POST localhost:8731/api/seats/sheets/12/closures \
+  -H 'Content-Type: application/json' \
+  -d '{"request_no":"CLOSE-A04","seat_code":"A-04","reason":"椅面破损"}'
+
+# 4) 值班员提交整组目标（覆盖封座/临时位观众 + 互换联动），取回稳定指令序列
+curl -s -X POST localhost:8731/api/seats/sheets/12/plans \
+  -H 'Content-Type: application/json' -d '{
+  "request_no":"PLAN-001",
+  "targets":[
+    {"ticket_no":"LP-...-L04","seat_code":"A-06"},
+    {"ticket_no":"LP-...-L05","seat_code":"A-10"},
+    {"ticket_no":"LP-...-L01","seat_code":"A-02"},
+    {"ticket_no":"LP-...-L02","seat_code":"A-01"}]}'
+
+# 5) 查座 / 查进展（下一步可执行指令、障碍、完成判定）
+curl -s localhost:8731/api/seats/sheets/12 | python3 -m json.tool
+curl -s localhost:8731/api/seats/sheets/12/progress | python3 -m json.tool
+
+# 6) 场务按稳定编号逐条确认（arrived；或 cancelled=没动且以后不执行）
+curl -s -X POST localhost:8731/api/seats/moves/MV-20261207-0001-01/confirm \
+  -H 'Content-Type: application/json' \
+  -d '{"request_no":"CONF-001-1","outcome":"arrived"}'
+
+# 7) 响应丢失/重启后凭请求编号取回同一次派发或确认；同号改内容会 409
+curl -s localhost:8731/api/seats/requests/PLAN-001
+curl -s localhost:8731/api/seats/requests/CONF-001-1
+```
+
+### 可复跑示例剧情（`demo_seats.py`，113 项真实 HTTP 断言）
+
+`python3 -I demo_seats.py` 自动起服务（端口 **8747**，独立库
+`demo_seat_data/theater_seats.db`，每次删除重建，日志 `demo_seat_data/server.log`），
+完整演出：
+
+1. 造 valid 交片 + 设备 + 主场 `XF-SEAT-LIVE`、未启用对照场 `XF-SEAT-OFF`、
+   无临时位对照场 `XF-SEAT-CYCLE`；登记团体与 600 元限定主场资助；出 18 张票。
+2. 启用前核销 7 名老观众并在启用时登记到 `A-01..A-05/T-01/T-02`；
+   漏登记、无障碍错位均 409 且零残留；启用幂等/同号冲突。
+3. 启用后门禁：无预留核销 409；无障碍票拒普通位/临时位；临时位不可预留；
+   分配/改派/同座幂等；V2 预留 A-06 后交回即释放；V1/V3 凭预留核销；
+   P1/P2/P3 的 ZZ-SEAT-01 资助各 20000 分结算全程不变、桶恒等。
+4. 封 A-04（幂等/冲突/重复事实回显），阻断封座后的分配与目标。
+5. 四类失败整组（漏覆盖、重复目标、目标已封、外部预留持有）+ 无临时位互换无解
+   + 未启用场 409 且原核销照常；失败均无计划落库。
+6. `PLAN-001` 五人（含封座/两名临时位观众 + A-01↔A-02 互换）解出 6 条指令，
+   顺序为 `P4 A-04→A-06`、`P5 T-01→A-10`、`P6 T-02→A-11`、
+   `P1 A-01→T-01`、`P2 A-02→A-01`、`P1 T-01→A-02`；派发幂等/冲突/回执；
+   锁定端点分配被拒、未涉及 A-12 仍分配并核销入场；乱序确认被守卫拒绝。
+7. 三条链指令用 Barrier 三线程并发确认全部落账；P4 从已封起点迁出如实记录。
+8. 中途封 A-02：P2 竞争确认恰一成一幂等；P1 被如实确认进入已封 A-02
+   （`destination_closed`），进展判定未完成并列出封闭位观众。
+9. `PLAN-002`：P1 迁出到 A-14；P7 联动指令确认 cancelled；新请求号重复确认
+   PLAN-001 旧指令不挪动 P1（仍在 A-14）；P1 完整履历
+   `A-01→T-01→A-02→A-14` 留痕。
+10. **杀进程重启**后 PLAN-001/002/确认回执凭请求号原样取回、指令状态存续、
+    重送派发幂等；重启后 `PLAN-003` 让 P7 从实际 A-05 完成到 A-13，
+    全场 `completion_eligible=true`，17 个位置逐位台账正确（10 occupied +
+    2 reserved，封闭位已空）。
+11. 查座过滤/单指令/计划列表/票座履历核对；`demo.py`、`demo_show.py`、
+    `demo_tickets.py` 与全部单元测试回归通过。
+
+核心规则另有 24 项单元测试 `test_seats.py`（临时 SQLite；启用校验、需求矩阵、
+核销门禁与交回释放、封座、链/环规划、无障碍缓冲、覆盖义务、幂等冲突、
+确认顺序守卫、重复确认保护、中途封座、取消换组、新连接续存、60 随机布局
+序列可执行性）。
+
 ## 演示剧情（demo.py，30 项断言）
 
 1. 两台机各自单剪全部合法；无切点跨度内连切被拒，登记切点后换镜合法（对照）。
@@ -400,12 +667,19 @@ curl -s localhost:8731/api/tickets/LP-20261207-0004-L01
 
 ```
 schema.sql     SQLite 表结构（剪辑域版本/历史表 + 放映控制 单/修订/输出/就绪/放映/许可表
-               + 团体联票 团体/资助/适用场次/办理/票/结算分摊表）
-server.py      HTTP 后端 + 约束解算器 + 放映控制状态机 + 团体联票结算与字典序分摊（零第三方依赖）
+               + 团体联票 团体/资助/适用场次/办理/票/结算分摊表
+               + 现场换座 启用场次/位置/封座/票座 linkage/事件/整组计划/移动指令/请求台账）
+server.py      HTTP 后端 + 约束解算器 + 放映控制状态机 + 团体联票结算与字典序分摊
+               + /api/seats 路由与核销/交回的座位门禁衔接（零第三方依赖）
+seating.py     现场换座领域模块：启用登记/需求与容量校验/封座/预留分配/整组链环规划器/
+               稳定指令状态机/确认守卫/进展与完成判定/请求幂等台账（纯标准库）
 demo.py        剪辑约束真实 HTTP 端到端演示与断言（30 项）
 demo_show.py   放映控制真实 HTTP 演示：换单/竞争/中止分时释放/重启（60 项）
 demo_tickets.py 团体联票真实 HTTP 演示：到期迁移/失败重试/幂等冲突/跨次合办/并发/重启（67 项）
+demo_seats.py  现场换座真实 HTTP 可复跑示例：封座/链环规划/临时位缓冲/并发确认/
+               中途封座/取消换组/请求幂等/重复确认保护/重启续存（113 项）
 test_rules.py  剪辑核心规则单元测试
 test_show.py   放映控制分配/幂等/中止/迟到消息/续存单元测试（9 项）
 test_tickets.py 团体联票/资助分摊/到期边界/原子性/幂等/对拍单元测试（19 项）
+test_seats.py  座位管理/规划器/指令状态机/幂等/重启单元测试（24 项，含随机序列对拍）
 ```
